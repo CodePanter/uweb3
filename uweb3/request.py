@@ -423,9 +423,6 @@ class IndexedFieldStorage:
     def __dict__(self):
         return {key: self.getvalue(key) for key in self}
 
-    def iteritems(self):
-        return ((key, self.getlist(key)) for key in self)
-
     def items(self):
         return list(self.iteritems())
 
