@@ -6,12 +6,14 @@ Functions:
            Refer to the documentation enclosed in the connections module for
            argument information.
 """
-__author__ = 'Stef van Houten <stef@underdark.nl>'
-__version__ = '0.10'
+
+__author__ = "Stef van Houten <stef@underdark.nl>"
+__version__ = "0.10"
 
 # Application specific modules
 from . import connection
 
+
 def Connect(*args, **kwargs):
-  """Factory function for connection.Connection."""
-  return connection.Connection(*args, **kwargs)
+    """Factory function for connection.Connection."""
+    return connection.Connection(*args, **kwargs)

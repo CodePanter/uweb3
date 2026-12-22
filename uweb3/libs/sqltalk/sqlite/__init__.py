@@ -8,19 +8,19 @@ import sqlite3
 from . import connection
 
 VERSION_INFO = (2, 6, 0)  # Legacy sqlite3 wrapper version, removed in Python 3.14.
-SQLITE_VERSION_INFO = tuple(map(int, sqlite3.sqlite_version.split('.')))
+SQLITE_VERSION_INFO = tuple(map(int, sqlite3.sqlite_version.split(".")))
 
 
 def Connect(*args, **kwds):
-  """Factory function for connection.Connection."""
-  kwds.setdefault('detect_types', sqlite3.PARSE_DECLTYPES)
-  return connection.Connection(*args, **kwds)
+    """Factory function for connection.Connection."""
+    kwds.setdefault("detect_types", sqlite3.PARSE_DECLTYPES)
+    return connection.Connection(*args, **kwds)
 
 
 def ThreadConnect(*args, **kwds):
-  """Factory function for connection.ThreadedConnection."""
-  kwds.setdefault('detect_types', sqlite3.PARSE_DECLTYPES)
-  return connection.ThreadedConnection(*args, **kwds)
+    """Factory function for connection.ThreadedConnection."""
+    kwds.setdefault("detect_types", sqlite3.PARSE_DECLTYPES)
+    return connection.ThreadedConnection(*args, **kwds)
 
 
 DataError = sqlite3.DataError
