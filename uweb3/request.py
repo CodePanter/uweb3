@@ -2,15 +2,12 @@
 """µWeb3 request module."""
 
 # Standard modules
-import cgi
 from urllib.parse import parse_qs, parse_qsl
-import io as stringIO
 import http.cookies as cookie
-import re
 import json
 
 # uWeb modules
-from . import response
+from . import responsetype
 
 MAX_COOKIE_LENGTH = 4096
 MAX_REQUEST_BODY_SIZE = 20000000  # 20MB
@@ -165,6 +162,7 @@ class Request:
                                 content = content.decode(charset or self.charset)
                         except UnicodeDecodeError:
                             pass
+
                         if filename:
                             file_obj = {
                                 "filename": filename,
@@ -176,166 +174,257 @@ class Request:
                             else:
                                 self.vars["files"][name] = [file_obj]
                         else:
-                            fields.append(f"{name}={content}")
-                self.vars[self.method.lower()] = IndexedFieldStorage(
-                    stringIO.StringIO("&".join(fields)),
-                    environ={"REQUEST_METHOD": "POST"},
-                )
+                            # Multipart values are already decoded, not URL-encoded.
+                            fields.append((str(name), str(content)))
+                self.vars[self.method.lower()] = IndexedFieldStorage.FromPairs(fields)
             else:
                 self.vars[self.method.lower()] = IndexedFieldStorage(
-                    stringIO.StringIO(request_payload.decode(self.charset)),
-                    environ={"REQUEST_METHOD": "POST"},
+                    request_payload.decode(self.charset)
                 )
 
-    @property
-    def path(self):
-        return DecodeWSGIPath(self.env.get("PATH_INFO", ""))
+        @property
+        def path(self):
+            return DecodeWSGIPath(self.env.get("PATH_INFO", ""))
 
-    @property
-    def response(self):
-        if self._response is None:
-            self._response = response.Response(headers=self._out_headers)
-        return self._response
+        @property
+        def response(self):
+            if self._response is None:
+                self._response = responsetype.Response(headers=self._out_headers)
+            return self._response
 
-    def Redirect(self, location, httpcode=307):
-        REDIRECT_PAGE = (
-            "<!DOCTYPE html><html><head><title>Page moved</title></head>"
-            '<body>Page moved, please follow <a href="{}">this link</a>'
-            "</body></html>"
-        ).format(location)
+        def Redirect(self, location, httpcode=307):
+            REDIRECT_PAGE = (
+                "<!DOCTYPE html><html><head><title>Page moved</title></head>"
+                '<body>Page moved, please follow <a href="{}">this link</a>'
+                "</body></html>"
+            ).format(location)
 
-        headers = {"Location": location}
-        if self.response.headers.get("Set-Cookie"):
-            headers["Set-Cookie"] = self.response.headers.get("Set-Cookie")
-        return response.Response(
-            content=REDIRECT_PAGE,
-            content_type=self.response.headers.get("Content-Type", "text/html"),
-            httpcode=httpcode,
-            headers=headers,
-        )
-
-    def headers_from_env(self, env):
-        for key, value in env.items():
-            if key.startswith("HTTP_"):
-                yield key[5:].lower().replace("_", "-"), value
-
-    def AddCookie(self, key, value, **attrs):
-        """Adds a new cookie header to the response.
-
-        Arguments:
-          @ key: str
-            The name of the cookie.
-          @ value: str
-            The actual value to store in the cookie.
-          % expires: str ~~ None
-            The date + time when the cookie should expire. The format should be:
-            "Wdy, DD-Mon-YYYY HH:MM:SS GMT" and the time specified in UTC.
-            The default means the cookie never expires.
-            N.B. Specifying both this and `max_age` leads to undefined behavior.
-          % path: str ~~ '/'
-            The path for which this cookie is valid. This default ('/') is different
-            from the rule stated on Wikipedia: "If not specified, they default to
-            the domain and path of the object that was requested".
-          % domain: str ~~ None
-            The domain for which the cookie is valid. The default is that of the
-            requested domain.
-          % max_age: int
-            The number of seconds this cookie should be used for. After this period,
-            the cookie should be deleted by the client.
-            N.B. Specifying both this and `expires` leads to undefined behavior.
-          % secure: boolean
-            When True, the cookie is only used on https connections.
-          % httponly: boolean
-            When True, the cookie is only used for http(s) requests, and is not
-            accessible through Javascript (DOM).
-        """
-        if isinstance(value, (str)) and len(value.encode("utf-8")) >= MAX_COOKIE_LENGTH:
-            raise CookieTooBigError(
-                "Cookie is larger than %d bytes and wont be set" % MAX_COOKIE_LENGTH
+            headers = {"Location": location}
+            if self.response.headers.get("Set-Cookie"):
+                headers["Set-Cookie"] = self.response.headers.get("Set-Cookie")
+            return response.Response(
+                content=REDIRECT_PAGE,
+                content_type=self.response.headers.get("Content-Type", "text/html"),
+                httpcode=httpcode,
+                headers=headers,
             )
 
-        new_cookie = Cookie({key: value})
-        if "max_age" in attrs:
-            attrs["max-age"] = attrs.pop("max_age")
-        new_cookie[key].update(attrs)
-        if "samesite" not in attrs and "secure" not in attrs:
-            try:  # only supported from python 3.8 and up
-                attrs["samesite"] = (
-                    "Lax"  # set default to LAX for no secure (eg, local) sessions.
+        def headers_from_env(self, env):
+            for key, value in env.items():
+                if key.startswith("HTTP_"):
+                    yield key[5:].lower().replace("_", "-"), value
+
+        def AddCookie(self, key, value, **attrs):
+            """Adds a new cookie header to the response.
+
+            Arguments:
+              @ key: str
+                The name of the cookie.
+              @ value: str
+                The actual value to store in the cookie.
+              % expires: str ~~ None
+                The date + time when the cookie should expire. The format should be:
+                "Wdy, DD-Mon-YYYY HH:MM:SS GMT" and the time specified in UTC.
+                The default means the cookie never expires.
+                N.B. Specifying both this and `max_age` leads to undefined behavior.
+              % path: str ~~ '/'
+                The path for which this cookie is valid. This default ('/') is different
+                from the rule stated on Wikipedia: "If not specified, they default to
+                the domain and path of the object that was requested".
+              % domain: str ~~ None
+                The domain for which the cookie is valid. The default is that of the
+                requested domain.
+              % max_age: int
+                The number of seconds this cookie should be used for. After this period,
+                the cookie should be deleted by the client.
+                N.B. Specifying both this and `expires` leads to undefined behavior.
+              % secure: boolean
+                When True, the cookie is only used on https connections.
+              % httponly: boolean
+                When True, the cookie is only used for http(s) requests, and is not
+                accessible through Javascript (DOM).
+            """
+            if (
+                isinstance(value, (str))
+                and len(value.encode("utf-8")) >= MAX_COOKIE_LENGTH
+            ):
+                raise CookieTooBigError(
+                    "Cookie is larger than %d bytes and wont be set" % MAX_COOKIE_LENGTH
                 )
-            except cookie.CookieError:
-                pass
-        self.AddHeader("Set-Cookie", new_cookie[key].OutputString())
 
-    def AddHeader(self, name, value):
-        if name == "Set-Cookie":
-            if not self.response.headers.get("Set-Cookie"):
-                self.response.headers["Set-Cookie"] = [value]
+            new_cookie = Cookie({key: value})
+            if "max_age" in attrs:
+                attrs["max-age"] = attrs.pop("max_age")
+            new_cookie[key].update(attrs)
+            if "samesite" not in attrs and "secure" not in attrs:
+                try:  # only supported from python 3.8 and up
+                    attrs["samesite"] = (
+                        "Lax"  # set default to LAX for no secure (eg, local) sessions.
+                    )
+                except cookie.CookieError:
+                    pass
+            self.AddHeader("Set-Cookie", new_cookie[key].OutputString())
+
+        def AddHeader(self, name, value):
+            if name == "Set-Cookie":
+                if not self.response.headers.get("Set-Cookie"):
+                    self.response.headers["Set-Cookie"] = [value]
+                    return
+                self.response.headers["Set-Cookie"].append(value)
                 return
-            self.response.headers["Set-Cookie"].append(value)
-            return
-        self.response.AddHeader(name, value)
+            self.response.AddHeader(name, value)
 
-    def DeleteCookie(self, name):
-        """Deletes cookie by name
+        def DeleteCookie(self, name):
+            """Deletes cookie by name
 
-        Arguments
-        @ name: str
-        """
-        self.AddHeader(
-            "Set-Cookie",
-            f"{name}=deleted; expires=Thu, 01 Jan 1970 00:00:00 GMT;",
-        )
+            Arguments
+            @ name: str
+            """
+            self.AddHeader(
+                "Set-Cookie",
+                f"{name}=deleted; expires=Thu, 01 Jan 1970 00:00:00 GMT;",
+            )
 
 
-class IndexedFieldStorage(cgi.FieldStorage):
-    """Adaption of cgi.FieldStorage with a few specific changes.
-
-    Notable differences with cgi.FieldStorage:
-      1) `environ.QUERY_STRING` does not add to the returned FieldStorage
-         This way we maintain a strict separation between POST and GET variables.
-      2) Field names in the form 'foo[bar]=baz' will generate a dictionary:
-           foo = {'bar': 'baz'}
-         Multiple statements of the form 'foo[%s]' will expand this dictionary.
-         Multiple occurrances of 'foo[bar]' will result in unspecified behavior.
-      3) Automatically attempts to parse all input as UTF8. This is the proposed
-         standard as of 2005: http://tools.ietf.org/html/rfc3986.
+class FormField:
+    """A small value object compatible with the text fields previously returned
+    by IndexedFieldStorage's dictionary-style indexing.
     """
 
-    FIELD_AS_ARRAY = re.compile(r"(.*)\[(.*)\]")
+    filename = file = type = headers = None
+
+    def __init__(self, name, value):
+        self.name = name
+        self.value = value
+
+
+class IndexedFieldStorage:
+    """URL-encoded form fields, with the historical uWeb3 lookup interface.
+
+    GET parameters are never read from environ. Repeated names retain their
+    order. name[key] fields form a dictionary placed before scalar values
+    of the same name. name[] is an unindexed repeated field, equivalent to
+    name=...; explicit keys retain the legacy last-value-wins behaviour.
+
+    This is a form-value container, not a general MIME or CGI parser.
+    Request handles multipart files separately.
+    """
+
+    __slots__ = ("_fields", "list")
+
+    def __init__(
+        self,
+        fp=None,
+        *,
+        environ=None,
+        keep_blank_values=False,
+        strict_parsing=False,
+        encoding="utf-8",
+        errors="replace",
+        max_num_fields=None,
+    ):
+        """Accept an encoded string, bytes or a file-like form body.
+
+        No input stream is opened implicitly, even when no body is provided.
+        If CONTENT_LENGTH is supplied with a stream, read at most that length.
+        """
+        if fp is None:
+            data = ""
+        elif isinstance(fp, (str, bytes)):
+            data = fp
+        else:
+            length = (environ or {}).get("CONTENT_LENGTH")
+            if length not in (None, ""):
+                length = int(length)
+                if length < 0:
+                    raise ValueError("Negative CONTENT_LENGTH")
+                data = fp.read(length)
+            else:
+                data = fp.read()
+        if isinstance(data, bytes):
+            data = data.decode(encoding, errors)
+        pairs = parse_qsl(
+            data,
+            keep_blank_values=keep_blank_values,
+            strict_parsing=strict_parsing,
+            encoding=encoding,
+            errors=errors,
+            max_num_fields=max_num_fields,
+        )
+        self._LoadPairs(pairs)
+
+    @classmethod
+    def FromPairs(cls, pairs, keep_blank_values=False):
+        """Build from already-decoded (name, value) pairs, e.g. multipart fields."""
+        storage = cls()
+        storage._LoadPairs(
+            (name, value) for name, value in pairs if keep_blank_values or value != ""
+        )
+        return storage
+
+    def _LoadPairs(self, pairs):
+        indexed = {}
+        ordinary = []
+        for name, value in pairs:
+            # Retain the old greedy bracket matching without a potentially
+            # quadratic regex on attacker-controlled field names.
+            head = name.split("\n", 1)[0]
+            end = head.rfind("]")
+            start = head.rfind("[", 0, end) if end >= 0 else -1
+            if start < 0:
+                ordinary.append(FormField(name, value))
+            else:
+                group, key = head[:start], head[start + 1 : end]
+                if key:
+                    indexed.setdefault(group, {})[key] = value
+                else:
+                    ordinary.append(FormField(group, value))
+        # Preserve the old behaviour: grouped values precede unindexed values,
+        # regardless of their position in the submitted body.
+        self.list = [FormField(name, value) for name, value in indexed.items()]
+        self.list.extend(ordinary)
+        self._fields = {}
+        for field in self.list:
+            self._fields.setdefault(field.name, []).append(field)
+
+    def __getitem__(self, key):
+        fields = self._fields[key]
+        return fields[0] if len(fields) == 1 else list(fields)
+
+    def __contains__(self, key):
+        return key in self._fields
+
+    def __iter__(self):
+        return iter(self._fields)
+
+    def __len__(self):
+        return len(self._fields)
+
+    def keys(self):
+        return list(self._fields)
+
+    def getlist(self, key):
+        return [field.value for field in self._fields.get(key, ())]
+
+    def getfirst(self, key, default=None):
+        fields = self._fields.get(key)
+        return fields[0].value if fields else default
+
+    def getvalue(self, key, default=None):
+        values = self.getlist(key)
+        if not values:
+            return default
+        return values[0] if len(values) == 1 else values
 
     def iteritems(self):
         return ((key, self.getlist(key)) for key in self)
 
-    def items(self):
-        return list(self.iteritems())
-
-    def read_urlencoded(self):
-        indexed = {}
-        self.list = []
-        for field, value in parse_qsl(
-            self.fp.read(self.length), self.keep_blank_values, self.strict_parsing
-        ):
-            if self.FIELD_AS_ARRAY.match(str(field)):
-                field_group, field_key = self.FIELD_AS_ARRAY.match(field).groups()
-                indexed.setdefault(field_group, cgi.MiniFieldStorage(field_group, {}))
-                indexed[field_group].value[field_key] = value
-            else:
-                self.list.append(cgi.MiniFieldStorage(field, value))
-        self.list = list(indexed.values()) + self.list
-        self.skip_lines()
-
     def __repr__(self):
-        return "{%s}" % ",".join(
-            f"'{k}': '{v if len(v) > 1 else v[0]}'" for k, v in self.iteritems()
-        )
+        return repr(self.__dict__)
 
     @property
     def __dict__(self):
-        return {
-            key: value if len(value) > 1 else value[0]
-            for key, value in self.iteritems()
-        }
+        return {key: self.getvalue(key) for key in self}
 
 
 class QueryArgsDict(dict):
