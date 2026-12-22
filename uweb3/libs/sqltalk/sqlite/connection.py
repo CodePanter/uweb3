@@ -85,7 +85,7 @@ def _AgeSeconds(value):
     if value is None:
         return None
     timestamp = converters.ConvertTimestamp(value)
-    return (datetime.datetime.now(datetime.UTC) - timestamp).total_seconds()
+    return (datetime.datetime.now(datetime.timezone.utc) - timestamp).total_seconds()
 
 
 class Connection(SQLiteEscaping, sqlite3.Connection):
