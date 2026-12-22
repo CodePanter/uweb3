@@ -5,6 +5,7 @@ __author__ = 'Jan Klopper (janunderdark.nl)'
 __version__ = 0.2
 
 import sys
+import logging
 
 import uweb3
 
@@ -19,9 +20,9 @@ class ConnectionManager(object):
   It finds out which connection was requested by looking at the call stack, and
   figuring out what database type the model class calling it belongs to.
 
-  Connected databases are stored and reused.
-  On delete, the databases are closed and any lingering transactions are
-  committed. to complete the database writes.
+  Persistent connectors are reused; request-scoped connectors are released
+  between requests. Transaction semantics remain the responsibility of each
+  underlying connector.
   """
 
   DEFAULTCONNECTIONMANAGER = None
@@ -45,6 +46,9 @@ class ConnectionManager(object):
     """
     self.__connectors = {} # classes
     self.__connections = {} # instances
+    self.__connection_requests = {} # owners of non-persistent connectors
+    self._request = None
+    self._explicit_request_lifecycle = False
     self.config = config
     self.options = options
     self.debug = debug
@@ -59,6 +63,7 @@ class ConnectionManager(object):
     self.RegisterConnector(Sqlite)
     self.RegisterConnector(Mongo)
     self.RegisterConnector(SqlAlchemy)
+    self.RegisterConnector(Memory)
 
   def RegisterConnector(self, handler, default=False):
     """Make the ConnectonManager aware of a new type of connector.
@@ -102,29 +107,64 @@ class ConnectionManager(object):
     # Decide the type of connection to return for this caller
     con_type = (caller_cls._CONNECTOR if hasattr(caller_cls, '_CONNECTOR') else
                 self.DEFAULTCONNECTIONMANAGER)
-    if (con_type in self.__connections and
-        hasattr(self.__connections[con_type], 'connection')):
-      return self.__connections[con_type].connection
+    connector = self.__connections.get(con_type)
+    request = None
+    if connector is not None:
+      persistent = getattr(connector, 'PERSISTENT', True)
+      if not persistent:
+        # Even callers using the legacy stack-based request lookup must
+        # never be given a request-scoped connector owned by another request.
+        request = self.request
+        if self.__connection_requests.get(con_type) is not request:
+          self._Disconnect(con_type)
+          connector = None
+      if connector is not None:
+        if hasattr(connector, 'connection'):
+          return connector.connection
+        self._Disconnect(con_type)
 
     try:
-      # instantiate a connection
-      self.__connections[con_type] = self.__connectors[con_type](
-          self.config, self.options, self.request, self.debug)
-      return self.__connections[con_type].connection
-    except KeyError as error:
-      raise TypeError('No connector for: %r, available: %r, %r' % (
-          con_type, self.__connectors, error))
+      handler = self.__connectors[con_type]
+    except KeyError:
+      raise TypeError('No connector for: %r, available: %r' % (
+          con_type, self.__connectors)) from None
+
+    if request is None:
+      request = self.request
+    # Publish only a successfully constructed connector with a connection.
+    connector = handler(self.config, self.options, request, self.debug)
+    connection = connector.connection
+    self.__connections[con_type] = connector
+    if not getattr(connector, 'PERSISTENT', True):
+      self.__connection_requests[con_type] = request
+    return connection
+
+  def BeginRequest(self, request):
+    """Bind the current request and discard abandoned request connections.
+
+    Repeated acquisition by PageMakers for the same request is harmless.
+    Only one request may be active per manager (serial worker processes).
+    """
+    if request is None:
+      raise ValueError('BeginRequest requires a request')
+    self._explicit_request_lifecycle = True
+    if self._request is request:
+      return
+    self.PostRequest()
+    self._request = request
 
   @property
   def request(self):
-    """Returns the request object as looked up in the stack.
+    """Returns the explicitly bound request, or the legacy stack lookup.
 
     When no connection can be found or made due to a missing request from this
     context a TypeError will be raised.
-
-    When no connection can be found or made Due to a missing connector class a
-    TypeError will be raised.
     """
+    if self._explicit_request_lifecycle:
+      if self._request is None:
+        raise TypeError('No active request; call BeginRequest first')
+      return self._request
+
     requestdepth = self.requestdepth
     while requestdepth < self.requestmaxdepth:
       try:
@@ -145,6 +185,8 @@ class ConnectionManager(object):
     return self.RelevantConnection().__exit__(*args)
 
   def __getattr__(self, attribute):
+    if attribute.startswith('__'):
+      raise AttributeError(attribute)
     return getattr(self.RelevantConnection(), attribute)
 
   def RollbackAll(self):
@@ -157,26 +199,49 @@ class ConnectionManager(object):
       except NotImplementedError:
         pass
 
-  def PostRequest(self):
-    """This cleans up any non persistent connections.
-    Eg, connections that rely on request information, or connections that should
-    not be kept alive beyond the scope of a request.
-    """
-    cleanups = []
-    for classname in self.__connections:
-      if (hasattr(self.__connections[classname], 'PERSISTENT') and not self.__connections[classname].PERSISTENT):
-        cleanups.append(classname)
-      else:
-        connector = self.__connections[classname]
-        if len(connector.connection.queries) != 0:
-          connector.Rollback()
+  def _Disconnect(self, name):
+    """Evict the connector before attempting its cleanup."""
+    connector = self.__connections.pop(name, None)
+    self.__connection_requests.pop(name, None)
+    if connector is None:
+      return
+    try:
+      connector.Disconnect()
+    except NotImplementedError:
+      pass
+    except Exception:
+      # One failing connector must not prevent eviction of the others.
+      logging.getLogger(__name__).exception('Failed to disconnect connector %s', name)
 
-    for classname in cleanups:
-      try:
-        self.__connections[classname].Disconnect()
-      except (NotImplementedError, TypeError, ConnectionError):
-        pass
-      del(self.__connections[classname])
+  def PostRequest(self, request=None):
+    """Release non-persistent connectors and the active request.
+
+    If a request is provided, ignore cleanup from an older PageMaker.
+    The optional argument keeps existing PostRequest() callers compatible.
+    """
+    if (request is not None and self._explicit_request_lifecycle and
+        self._request is not request):
+      return
+    self._request = None
+    for name, connector in list(self.__connections.items()):
+      if not getattr(connector, 'PERSISTENT', True):
+        self._Disconnect(name)
+        continue
+      # Legacy connectors need not implement this hook. Persistent drivers
+      # can discard request-local resources without replacing their pool.
+      cleanup = getattr(type(connector), 'PostRequest', None)
+      if cleanup is not None:
+        try:
+          cleanup(connector)
+        except Exception:
+          logging.getLogger(__name__).exception('Failed to reset connector %s', name)
+          self._Disconnect(name)
+
+  def DisconnectAll(self):
+    """Close all currently instantiated connectors, for worker shutdown."""
+    self._request = None
+    for name in list(self.__connections):
+      self._Disconnect(name)
 
   def __iter__(self):
     """Pass tru to the Relevant connection as an Iterable, so variable unpacking
@@ -185,13 +250,13 @@ class ConnectionManager(object):
     return iter(self.RelevantConnection())
 
   def __del__(self):
-    """Cleans up all references, and closes all connectors"""
-    if self.debug:
-      print('Deleting model connections.')
-    for classname in self.__connectors:
-      if not hasattr(self.__connectors[classname], 'connection'):
-        continue
-      try:
-        self.__connections[classname].Disconnect()
-      except (NotImplementedError, TypeError, ConnectionError):
-        pass
+    """Best-effort cleanup at destruction; explicit shutdown is preferable."""
+    try:
+      for name, connector in list(self.__dict__.get(
+          '_ConnectionManager__connections', {}).items()):
+        # MongoClient.close() must not run from __del__; use explicit shutdown.
+        if getattr(type(connector), 'FINALIZE', True):
+          self._Disconnect(name)
+    except Exception:
+      # Destructors can run after module globals have been torn down.
+      pass

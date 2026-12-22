@@ -1,30 +1,55 @@
 #!/usr/bin/python3
-"""This file contains the connector for Mongo."""
-__author__ = 'Jan Klopper (janunderdark.nl)'
+"""MongoDB connector."""
+__author__ = 'Jan Klopper (jan@underdark.nl)'
 __version__ = 0.1
 
 from . import Connector
 
-class Mongo(Connector):
-  """Adds MongoDB support to connection manager object."""
 
-  def __init__(self,  config, options, request, debug=False):
-    """Returns a MongoDB database connection."""
+class Mongo(Connector):
+  """Reuse the MongoClient and its pool for the worker lifetime."""
+
+  PERSISTENT = True
+  # PyMongo requires explicit close outside a destructor.
+  FINALIZE = False
+
+  def __init__(self, config, options, request, debug=False):
     self.debug = debug
-    import pymongo
-    self.options = options.get(self.Name(), {})
+    self.options = dict(options.get(self.Name(), {}))
+    client = None
     try:
-      self.connection = pymongo.connection.Connection(
-         host=self.options.get('host', 'localhost'),
-         port=self.options.get('port', 27017))
-      if 'database' in self.options:
-        self.connection = self.connection[self.options['database']]
+      from pymongo import MongoClient
+      kwargs = {'host': self.options.get('host', 'localhost'),
+                'port': int(self.options.get('port', 27017))}
+      for option, driver_option in (('user', 'username'), ('password', 'password'),
+                                    ('authsource', 'authSource'),
+                                    ('authmechanism', 'authMechanism')):
+        if self.options.get(option) is not None:
+          kwargs[driver_option] = self.options[option]
+      # Preserve the client's normal lazy connection behavior.
+      client = MongoClient(**kwargs)
+      database = self.options.get('database')
+      self.connection = client[database] if database is not None else client
+      self._client = client
     except Exception as e:
-      raise ConnectionError('Connection to "%s" of type "%s" resulted in: %r' % (self.Name(), type(self), e))
+      if client is not None:
+        try:
+          client.close()
+        except Exception:
+          pass
+      raise ConnectionError('Connection to "%s" failed (%s)' %
+                            (self.Name(), type(e).__name__)) from e
+
+  def Rollback(self):
+    """No implicit cross-operation MongoDB transaction is active."""
+    raise NotImplementedError
 
   def Disconnect(self):
-    """Closes the Mongo connection."""
-    if self.debug:
-      print('%s closed connection to: %r' % (self.Name(), self.options.get('database', 'Unspecified')))
-    self.connection.close()
-    del(self.connection)
+    """Close the owning client, not the database handle."""
+    self.__dict__.pop('connection', None)
+    client = self.__dict__.pop('_client', None)
+    if client is not None:
+      if self.debug:
+        print('%s closed connection to: %r' %
+              (self.Name(), self.options.get('database', 'Unspecified')))
+      client.close()

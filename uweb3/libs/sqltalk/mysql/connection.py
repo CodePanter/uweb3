@@ -17,10 +17,11 @@ import weakref
 from pymysql import constants
 from pymysql import converters
 from . import cursor
+from ..escaping import Escaping, ValidateLiteral, EscapeValues as EscapeLegacyValues, EscapeField
 from .. import sqlresult
 
 
-class Connection(pymysql.connections.Connection):
+class Connection(Escaping, pymysql.connections.Connection):
   """MySQL Database Connection Object"""
 
   def __init__(self, user, passwd, *args, **kwargs):
@@ -52,7 +53,7 @@ class Connection(pymysql.connections.Connection):
                           character set regardless of this setting.
       charset:            If supplied, the connection character set will be
                           changed to this character set (MySQL-4.1 and newer).
-                          This enforces use_unicode=True.
+                          Defaults to utf8mb4; use_unicode defaults to True.
       sql_mode:           If supplied, the session SQL mode will be changed to
                           this setting (MySQL-4.1 and newer). For more details
                           and legal values, see the MySQL documentation.
@@ -75,7 +76,6 @@ class Connection(pymysql.connections.Connection):
     self.queries = []
     self.transaction_timer = None
     self.lock = threading.Lock()
-    self._charset = None
 
     # PyMySQL connect args mapping
     kwargs['user'] = user
@@ -95,10 +95,11 @@ class Connection(pymysql.connections.Connection):
       self.logger.setLevel(logging.WARNING)
 
     if kwargs.pop('disable_log', False):
-      self.logger.disable_logger = True
+      self.logger.disabled = True
 
-    autocommit = kwargs.pop('autocommit', True)
-    charset = kwargs.pop('charset', 'utf8')
+    autocommit = kwargs.pop('autocommit', None)
+    kwargs['charset'] = kwargs.get('charset') or 'utf8mb4'
+    kwargs.setdefault('use_unicode', True)
     sql_mode = kwargs.pop('sql_mode', None)
 
     # The following voodoo is necessary to avoid double references that would
@@ -115,8 +116,7 @@ class Connection(pymysql.connections.Connection):
 
       def StringDecoder(string):
         """Returns the unicode codepoints for an encoded bytestream."""
-        return string.decode(db.charset)
-
+        return string.decode(db.encoding)
       return StringDecoder
 
     encoders = {}
@@ -134,12 +134,10 @@ class Connection(pymysql.connections.Connection):
           converts[key] = value
     kwargs.setdefault('conv', {}).update(converts)
 
-    client_version = tuple(map(int, pymysql.get_client_info().split('.')[:2]))
-    kwargs.setdefault('client_flag', 0)
-    if client_version >= (4, 1):
-      kwargs['client_flag'] |= constants.CLIENT.MULTI_STATEMENTS
-    if client_version >= (5, 0):
-      kwargs['client_flag'] |= constants.CLIENT.MULTI_RESULTS
+    # Do not implicitly opt into multi-statements. Explicit client_flag
+    # options remain available to callers that require them.
+    if autocommit is not None:
+      kwargs['autocommit'] = autocommit
 
     # Done redefining variables for initialization. Engage PyMySQL!
     super(Connection, self).__init__(*args, **kwargs)
@@ -150,8 +148,6 @@ class Connection(pymysql.connections.Connection):
     if sql_mode:
       self.SetSqlMode(sql_mode)
 
-    self.charset = charset or self.character_set_name()
-
     self.transactional = bool(self.server_capabilities &
                               constants.CLIENT.TRANSACTIONS)
     self.autocommit_mode = None
@@ -161,35 +157,42 @@ class Connection(pymysql.connections.Connection):
       self.autocommit_mode = not self.transactional
 
   def __enter__(self):
-    """Refreshes the connection and returns a cursor, starting a transaction."""
-    if self.lock.acquire(
-    ):  # This will block when the lock is in use. In normal situations this should never happen.
+    """Refresh the connection and return a cursor, starting a transaction."""
+    if not self.lock.acquire(False):
+      raise self.OperationalError('A transaction is already open for this connection.')
+    try:
       self.counter_transactions += 1
-      if self.autocommit_mode:
-        del self.queries[:]
+      del self.queries[:]
       self._SetAutocommitState(self.autocommit_mode)
       self.StartTransactionTimer()
       return cursor.Cursor(self)
-    raise self.OperationalError(
-        'A transaction is already open for this connection.')
+    except BaseException:
+      self.ResetTransactionTimer()
+      self.lock.release()
+      raise
 
   def __exit__(self, exc_type, exc_value, _exc_traceback):
-    """End of transaction: commits on success, or rolls back on failure."""
-    self.ResetTransactionTimer()
-    if exc_type:
-      self.rollback()
-      if self.debug:
-        self.logger.exception(
-            'The transaction was rolled back after an exception.\n'
-            'Server: %s\nQueries in transaction (last one triggered):\n\n%s',
-            self.get_host_info(), '\n\n'.join(self.queries))
-    else:
-      if self.autocommit_mode:
-        self.commit()
+    """Commit on success, roll back on failure, always release the lock."""
+    try:
+      self.ResetTransactionTimer()
+      if exc_type:
+        self.rollback()
         if self.debug:
-          self.logger.debug('Transaction committed (server: %r).',
-                            self.get_host_info())
-    self.lock.release()
+          self.logger.debug('Transaction rolled back.', exc_info=(
+              exc_type, exc_value, _exc_traceback))
+      else:
+        try:
+          self.commit()
+        except BaseException:
+          try:
+            self.rollback()
+          except Exception:
+            self.logger.exception('Rollback after failed commit also failed.')
+          raise
+        if self.debug:
+          self.logger.debug('Transaction committed.')
+    finally:
+      self.lock.release()
 
   def commit(self):
     super().commit()
@@ -207,32 +210,17 @@ class Connection(pymysql.connections.Connection):
     """Return the name of the currently used database"""
     return self.Query('SELECT DATABASE()')[0]
 
-  def EscapeField(self, field, multiple=False):
-    """Returns a SQL escaped field or table name.
+  def EscapeLiteral(self, value):
+    """Quote one SQL value using the active driver's escaping rules."""
+    ValidateLiteral(value)
+    return self._EscapeDriverValue(value)
 
-    Set multiple = True if field is a tuple of names to be escaped.
-    If multiple = False, and a tuple is encountered `field` as `name` will be
-      returned where the second part of the tuple is the `name` part.
-    """
-    if not field:
-      return ''
-    if isinstance(field, str):
-      fields = '.'.join('`%s`' % f.replace('`', '``') for f in field.split('.'))
-      return fields.replace('`*`', '*')
-    elif not multiple and isinstance(field, tuple):
-      return '%s as %s' % (self.EscapeField(field[0]), self.EscapeField(
-          field[1]))
-    return map(self.EscapeField, field)
+  def _EscapeDriverValue(self, value):
+    return self.escape(value, self.encoders)
 
   def EscapeValues(self, obj):
-    """Escapes any object passed in following the encoders dictionary.
-
-    Sequences and mappings will only have their contents escaped. All strings
-    will be encoded to the connection's character set.
-    """
-    if isinstance(obj, tuple) or isinstance(obj, list):
-      return list(map(lambda x: self.escape(x, self.encoders), obj))
-    return self.escape(obj, self.encoders)
+    """Preserve legacy driver converter behavior, including nested containers."""
+    return EscapeLegacyValues(obj, self._EscapeDriverValue)
 
   def Info(self):
     """Returns a dictionary of MySQL server info and current active database.
@@ -253,23 +241,22 @@ class Connection(pymysql.connections.Connection):
 
   def Query(self, query_string, cur=None):
     self.counter_queries += 1
-    if isinstance(query_string, str):
-      query_string = query_string.encode(self.charset)
-    if not cur:
+    if cur is None:
       cur = cursor.Cursor(self)
     cur.execute(query_string)
     stored_result = cur.fetchall()
     if stored_result:
       fields = list(stored_result[0])
     else:
-      fields = []
-    return sqlresult.ResultSet(affected=self.affected_rows(),
-                               charset=self.charset,
-                               fields=fields,
-                               insertid=self.insert_id(),
-                               query=query_string.decode(
-                                   self.charset, 'ignore'),
-                               result=stored_result)
+      fields = [field[0] for field in (cur.description or ())]
+    return sqlresult.ResultSet(
+        affected=self.affected_rows(),
+        charset=self.charset,
+        fields=fields,
+        insertid=self.insert_id(),
+        query=(query_string.decode(self.encoding, 'replace')
+               if isinstance(query_string, bytes) else query_string),
+        result=stored_result)
 
   def ServerInfo(self):
     """Returns a mysql specific set of server information"""
@@ -277,7 +264,7 @@ class Connection(pymysql.connections.Connection):
 
   def SetSqlMode(self, sql_mode):
     """Set the connection sql_mode. See MySQL documentation for legal values."""
-    self.Query('SET SESSION sql_mode=%s' % self.EscapeValues(sql_mode))
+    self.Query('SET SESSION sql_mode=%s' % self.EscapeLiteral(sql_mode))
 
   def ShowWarnings(self):
     """Return detailed information about warnings as a sequence of tuples of
@@ -303,6 +290,7 @@ class Connection(pymysql.connections.Connection):
     """Resets any existing transaction timer."""
     if self.transaction_timer:
       self.transaction_timer.cancel()
+      self.transaction_timer = None
 
   def _GetAutocommitState(self):
     """This returns the current setting for autocommiting transactions."""
@@ -313,24 +301,24 @@ class Connection(pymysql.connections.Connection):
 
     Character sets should be specified as known and supported by MySQL.
     """
-    return self._charset
+    return self.charset
 
   def _SetAutocommitState(self, state):
     """This sets the autocommit mode on the connection.
 
     This is False by default if the database supports transactions."""
-    try:
-      self.ping(reconnect=True)
-    except:
-      self.connect(sock=None)
+    self.ping(reconnect=True)
     super(Connection, self).autocommit(state)
     self.autocommit_mode = state
 
   def _SetCharacterSet(self, charset):
     """This sets the character set, refer to _GetCharacterSet for doc."""
-    if charset != self._charset:
-      super(Connection, self).set_charset(charset)
-      self._charset = charset
+    if charset != self.charset:
+      driver = super(Connection, self)
+      if hasattr(driver, 'set_character_set'):
+        driver.set_character_set(charset)
+      else:
+        driver.set_charset(charset)
 
   # Error classes taken from PyMySQL
   Error = pymysql.Error

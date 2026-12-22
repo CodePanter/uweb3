@@ -12,6 +12,7 @@ import threading
 import time
 import hashlib
 import glob
+from email.utils import formatdate
 from base64 import b64encode
 from pymysql import Error as pymysqlerr
 
@@ -20,6 +21,7 @@ import uweb3
 from uweb3.request import IndexedFieldStorage
 from ..connections import ConnectionManager
 from .. import response, templateparser
+from ..libs.paths import BasePath, PathOutsideBase
 
 RFC_1123_DATE = '%a, %d %b %Y %T GMT'
 
@@ -62,7 +64,8 @@ class CacheStorage:
 
   def Set(self, key, value):
     """Sets the `key` in the dictionary storage to `value`."""
-    self._dict[key] = value
+    with self._lock:
+      self._dict[key] = value
 
   def SetDefault(self, key, default=None):
     """Returns the value for `key` or sets it to `default` if it doesn't exist.
@@ -173,11 +176,7 @@ class Base:
 
   def __init__(self):
     self.persistent = self.PERSISTENT
-    # clean up any request tags in the template parser, We do this in the init
-    # because due to crashes we might not have triggered any __del__ or similar
-    # end of request code.
-    if '__parser' in self.persistent:
-      self.persistent.Get('__parser').ClearRequestTags()
+    self._request_parser = None
 
   def _PostInit(self):
     pass
@@ -190,12 +189,37 @@ class Base:
     assigned in there, this path will be used.
     Otherwise, the `TEMPLATE_DIR` will be used to load templates from.
     """
-    if '__parser' not in self.persistent:
-      self.persistent.Set('__parser', templateparser.Parser(
-          self.options.get('templates', {}).get('path', self.TEMPLATE_DIR)))
-    parser = self.persistent.Get('__parser')
-    parser.dictoutput = self.req.noparse
-    return parser
+    if self._request_parser is None:
+      # uWeb3 serves one request at a time per process. Persist compiled
+      # templates and policy, but reset request state on every acquisition.
+      app_root = os.path.realpath(getattr(self, 'LOCAL_DIR', os.getcwd()))
+      base = BasePath.from_config(app_root,
+          self.options.get('templates', {}).get('path', self.TEMPLATE_DIR))
+      key = self._ParserCacheKey(app_root, base.root)
+      try:
+        parser = self.persistent.Get(key)
+      except KeyError:
+        parser = templateparser.Parser(base.root)
+        self._ConfigureParser(parser)
+        self.persistent.Set(key, parser)
+      parser.BeginRequest(dictoutput=self.req.noparse)
+      self._request_parser = parser
+    self._request_parser.dictoutput = self.req.noparse
+    return self._request_parser
+
+  def _ParserCacheKey(self, app_root, template_root):
+    """Override if applications with the same roots need distinct policies."""
+    return ('__parser', type(self), app_root, template_root)
+
+  def _ConfigureParser(self, parser):
+    """Configure application policy, persistent tags and preloads once."""
+    pass
+
+  def _EndParserRequest(self):
+    """Release transient state without evicting the cached parser."""
+    if self._request_parser is not None:
+      self._request_parser.EndRequest()
+      self._request_parser = None
 
 
 class WebsocketPageMaker(Base):
@@ -313,7 +337,6 @@ class BasePageMaker(Base):
         This is the path to the uWeb3 routing file.
     """
     super(BasePageMaker, self).__init__()
-    self.__SetupPaths(executing_path)
     self.req = req
     self.cookies = req.vars['cookie']
     self.get = req.vars['get']
@@ -323,12 +346,17 @@ class BasePageMaker(Base):
     self.files = req.vars['files'] if 'files' in req.vars else {}
     self.config = config or None
     self.options = config.options if config else {}
+    self.__SetupPaths(executing_path)
     self.debug = DebuggerMixin in self.__class__.__mro__
+    # Share a manager between PageMakers of the same application, including
+    # the fallback PageMaker, without sharing connections across applications.
+    connection_key = ('__connection', self.LOCAL_DIR, id(self.config))
     try:
-      self.connection = self.persistent.Get('connection')
+      self.connection = self.persistent.Get(connection_key)
     except KeyError:
-      self.persistent.Set('connection', ConnectionManager(self.config, self.options, self.debug))
-      self.connection = self.persistent.Get('connection')
+      self.connection = ConnectionManager(self.config, self.options, self.debug)
+      self.persistent.Set(connection_key, self.connection)
+    self.connection.BeginRequest(self.req)
 
   def __str__(self):
     return str(type(self))
@@ -360,70 +388,37 @@ class BasePageMaker(Base):
     """Roll back all connections, this method can be overwritten by the user"""
     self.connection.Rollback()
 
-  @classmethod
-  def __SetupPaths(cls, executing_path):
-    """This sets up the correct paths for the PageMaker subclasses.
-
-    From the passed in `cls`, it retrieves the filename. Of that path, the
-    directory is used as the working directory. Then, the module constant
-    TEMPLATE_DIR is used to define class constants from.
-    """
-    local_file = os.path.abspath(sys.modules[cls.__module__].__file__)
-    cls.LOCAL_DIR = cls_dir = executing_path
-    cls.PUBLIC_DIR = os.path.realpath(os.path.join(cls_dir, cls.PUBLIC_DIR))
-    cls.TEMPLATE_DIR = os.path.realpath(os.path.join(cls_dir, cls.TEMPLATE_DIR))
+  def __SetupPaths(self, executing_path):
+    """Resolve trusted subclass defaults per instance, not on the class."""
+    if executing_path is None:
+      executing_path = os.path.dirname(os.path.abspath(sys.modules[type(self).__module__].__file__))
+    self.LOCAL_DIR = os.path.realpath(executing_path)
+    self.public_base = BasePath.from_config(self.LOCAL_DIR,
+        self.options.get('static', {}).get('path', type(self).PUBLIC_DIR))
+    self.PUBLIC_DIR = self.public_base.root
+    self.TEMPLATE_DIR = BasePath.from_config(self.LOCAL_DIR, type(self).TEMPLATE_DIR).root
 
   def Static(self, rel_path, content_type=None):
-    """Provides a handler for static content.
-
-    The requested `path` is truncated against a root (removing any uplevels),
-    and then added to the working dir + PUBLIC_DIR. If the request file exists,
-    then the requested file is retrieved, if needed mimetype guessed, and
-    returned to the client performing the request.
-
-    Should the requested file not exist, a 404 page is returned instead.
-
-    Arguments:
-      @ rel_path: str
-        The filename relative to the working directory of the webserver.
-      @ content_type: str
-        The content_type we will send to the client, If None it will be guessed
-        based on the extention or by the contents of the file (in that order).
-        If no guess can be made, text/plain will be used.
-
-    Returns:
-      Page: contains the content and mimetype of the requested file, or a 404
-            page if the file was not available on the local path.
-    """
-
-    abs_path = os.path.realpath(os.path.join(self.PUBLIC_DIR, rel_path.lstrip('/')))
-    if self.debug:
-      print('Serving static file:', abs_path)
-
-    if os.path.commonprefix((abs_path, self.PUBLIC_DIR)) != self.PUBLIC_DIR:
-      return self._StaticNotFound(rel_path)
+    """Read an already-decoded relative public resource; invalid paths are 404."""
     try:
+      with self.public_base.open(rel_path, url_path=True) as staticfile:
+        info = os.fstat(staticfile.fileno())
+        content = staticfile.read()
       if not content_type:
-        content_type, _encoding = mimetypes.guess_type(abs_path)
+        content_type, _encoding = mimetypes.guess_type(os.fspath(rel_path))
       if not content_type:
-        content_type = magic.from_file(abs_path, mime=True)
+        content_type = magic.from_buffer(content, mime=True)
       if not content_type:
-        content_type = 'text/plain'
-      mtime = os.path.getmtime(abs_path)
-      length = os.path.getsize(abs_path)
-      readtype = 'r' if content_type.startswith('text/') else 'rb'
-
-      with open(abs_path, readtype) as staticfile:
-        cache_days = self.CACHE_DURATION.get(content_type, 0)
-        expires = datetime.datetime.utcnow() + datetime.timedelta(cache_days)
-        return response.Response(content=staticfile.read(),
-                        content_type=content_type,
-                        headers={'Expires': expires.strftime(RFC_1123_DATE),
-                                 'cache-control': 'max-age=%d' %
-                                    (cache_days*24*60*60),
-                                 'last-modified': time.ctime(mtime),
-                                 'content-length': length})
-    except IOError:
+        content_type = 'application/octet-stream'
+      cache_days = self.CACHE_DURATION.get(content_type, 0)
+      return response.Response(content=content,
+          content_type=content_type,
+          headers={'Expires': formatdate(time.time() + cache_days*86400, usegmt=True),
+                   'cache-control': 'max-age=%d' % (cache_days*86400),
+                   'last-modified': formatdate(info.st_mtime, usegmt=True),
+                   'content-length': len(content),
+                   'X-Content-Type-Options': 'nosniff'})
+    except (OSError, PathOutsideBase):
       return self._StaticNotFound(rel_path)
 
   def _StaticNotFound(self, _path):
@@ -434,7 +429,7 @@ class BasePageMaker(Base):
   def _NotFound(self, _path):
     message = 'This is not the path you\'re looking for. No such path %r' % (
       self.req.env['PATH_INFO'])
-    return response.Response(message, content_type='text/html', httpcode=404)
+    return response.Response(message, content_type='text/plain', httpcode=404)
 
   def InternalServerError(self, exc_type, exc_value, traceback):
     """Returns a plain text notification about an internal server error."""
@@ -454,7 +449,10 @@ class BasePageMaker(Base):
   def CloseRequestConnections(self):
     """Method that gets called after each request to close 'request' based
     connections like signedcookieStores"""
-    self.connection.PostRequest()
+    try:
+      self.connection.PostRequest(self.req)
+    finally:
+      self._EndParserRequest()
 
 
 class DebuggerMixin:
@@ -618,13 +616,18 @@ class SparseAsyncPages(BasePageMaker):
   def SparseTemplateProvider(self, content_hash, path):
     """This provides the client with the raw template as used by the server side
     templateparser."""
+    # This endpoint deliberately publishes template source. Its hash is a
+    # version identifier, NOT authorization. Projects must restrict routes
+    # or the published template set if templates are not intended to be public.
     try:
-      template = self.parser[path]
-    except IOError:
-      return response.Response("This template does not exists",
+      parser = self.parser
+      with parser.template_base.open(path, 'r', encoding=parser.templateEncoding) as source:
+        template = source.read()
+    except (OSError, PathOutsideBase):
+      return response.Response("This template does not exist",
                                content_type='text/plain', httpcode=404)
-    if template._template_hash != content_hash:
-      return response.Response("This template does not exists anymore. %s %s" % (template._template_hash, content_hash),
+    if templateparser.HashContent(template) != content_hash:
+      return response.Response("This template does not exist anymore",
                                content_type='text/plain', httpcode=404)
     return response.Response(template, content_type='text/plain')
 
@@ -632,6 +635,7 @@ class SparseAsyncPages(BasePageMaker):
     return response.Response(templateparser.FileTemplate(os.path.join(
         os.path.dirname(__file__), 'sparserenderer.js')),
         content_type='application/javascript')
+
 
 # ##############################################################################
 # Classes for public use (wildcard import)

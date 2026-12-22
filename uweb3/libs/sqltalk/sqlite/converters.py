@@ -1,6 +1,7 @@
 import sqlite3
 import datetime
 import pytz
+import re
 import time
 
 
@@ -11,11 +12,11 @@ def DateFromTicks(ticks):
 
 
 def TimeFromTicks(ticks):
-  return INTERPRET_AS_UTC(datetime.time(*time.gmtime(ticks)[3:6]))
+  return datetime.time(*time.gmtime(ticks)[3:6], tzinfo=pytz.utc)
 
 
 def TimestampFromTicks(ticks):
-  return INTERPRET_AS_UTC(datetime.datetime.utcfromtimestamp(ticks))
+  return datetime.datetime.fromtimestamp(ticks, tz=pytz.utc)
 
 
 def AdaptDate(date_obj):
@@ -30,10 +31,8 @@ def AdaptDatetime(date_obj):
   The time portion is converted to milliseconds past midnight.
   These two are joined by a 'T'.
   """
-  try:
+  if date_obj.tzinfo is not None:
     date_obj = date_obj.astimezone(pytz.utc)
-  except ValueError:
-    pass  # naive datetime object
   timepart = date_obj.time()
   seconds = (timepart.hour * 3600000 + timepart.minute * 60000 +
              timepart.second * 1000 + timepart.microsecond // 1000)
@@ -47,10 +46,8 @@ def AdaptReadableDate(date_obj):
 
 def AdaptReadableDatetime(date_obj):
   """Adapts a datetime.datetime object to its ISO-8601 date/time notation."""
-  try:
+  if date_obj.tzinfo is not None:
     date_obj = date_obj.astimezone(pytz.utc)
-  except ValueError:
-    pass  # naive datetime object
   return date_obj.isoformat()
 
 
@@ -68,6 +65,8 @@ def ConvertDate(date_obj):
 
   Two stored formats are supported: The format as defined in SQLTalk, which is
   the number of days since Common Era, and the ISO-8601 date format."""
+  if isinstance(date_obj, bytes):
+    date_obj = date_obj.decode('ascii')
   try:
     # Assume date is the number of days since Common Era as a string.
     return datetime.date.fromordinal(int(date_obj))
@@ -82,6 +81,8 @@ def ConvertTimestamp(date_obj):
   This reads both a ISO-8601 formatted string, as well as the Underdark custom
   compressed datetime format as defined in AdaptDatetime above.
   """
+  if isinstance(date_obj, bytes):
+    date_obj = date_obj.decode('ascii')
   sep = 'T' if 'T' in date_obj else ' '
   try:
     # Assume that the datepart is days since Common Era,
@@ -91,13 +92,29 @@ def ConvertTimestamp(date_obj):
         datetime.datetime.fromordinal(int(datepart)) +
         datetime.timedelta(microseconds=int(timepart) * 1000))
   except ValueError:
-    # Either part couldn't be interpreter as integer, meaning they are ISO-8601.
-    date_obj, _sep, microseconds = date_obj.partition('.')
-    time_tuple = time.strptime(date_obj, '%Y-%m-%d' + sep + '%H:%M:%S')[:6]
-    if microseconds:
-      microseconds = int((microseconds + '00000')[:6])
-      time_tuple += microseconds,
-    return INTERPRET_AS_UTC(datetime.datetime(*time_tuple))
+    # Also accept ISO timestamps including fractional seconds and offsets.
+    if date_obj.endswith('Z'):
+      date_obj = date_obj[:-1] + '+00:00'
+    if hasattr(datetime.datetime, 'fromisoformat'):
+      parsed = datetime.datetime.fromisoformat(date_obj)
+    else:
+      # Python 3.6 lacks fromisoformat and accepts offsets without a colon.
+      date_obj = re.sub(r'([+-][0-9]{2}):([0-9]{2})$', r'\1\2', date_obj)
+      for fmt in ('%Y-%m-%d'+sep+'%H:%M:%S.%f%z',
+                  '%Y-%m-%d'+sep+'%H:%M:%S%z',
+                  '%Y-%m-%d'+sep+'%H:%M:%S.%f',
+                  '%Y-%m-%d'+sep+'%H:%M:%S'):
+        try:
+          parsed = datetime.datetime.strptime(date_obj, fmt)
+          break
+        except ValueError:
+          pass
+      else:
+        raise ValueError('Invalid timestamp: %r' % date_obj)
+    if parsed.tzinfo is None:
+      return INTERPRET_AS_UTC(parsed)
+    return parsed.astimezone(pytz.utc)
+
 
 
 sqlite3.register_adapter(datetime.date, AdaptDate)

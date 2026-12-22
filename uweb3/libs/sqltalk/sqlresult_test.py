@@ -53,17 +53,17 @@ class ResultRowBasicOperation(unittest.TestCase):
 
   def testLength(self):
     """ResultRow is aware of its own length."""
-    self.assertEquals(len(self.row), 3)
+    self.assertEqual(len(self.row), 3)
 
   def testGetByIndex(self):
     """ResultRow can retrieve data based on an index."""
-    self.assertEquals(self.row[0], 'Elmer')
-    self.assertEquals(self.row[2], 24)
+    self.assertEqual(self.row[0], 'Elmer')
+    self.assertEqual(self.row[2], 24)
 
   def testGetByKey(self):
     """ResultRow can retrieve data based on a key."""
-    self.assertEquals(self.row['nationality'], 'Dutch')
-    self.assertEquals(self.row['age'], 24)
+    self.assertEqual(self.row['nationality'], 'Dutch')
+    self.assertEqual(self.row['age'], 24)
 
   def testGetIndexError(self):
     """ResultRow throws FieldError when a bad index or bad key is requested."""
@@ -72,30 +72,30 @@ class ResultRowBasicOperation(unittest.TestCase):
 
   def testGetMethodIndex(self):
     """ResultRow's Get method works properly for indices."""
-    self.assertEquals(self.row.get(1), 'Dutch')
-    self.assertEquals(self.row.get(4), None)
+    self.assertEqual(self.row.get(1), 'Dutch')
+    self.assertEqual(self.row.get(4), None)
 
   def testGetMethodKey(self):
     """ResultRow's Get method works properly for keys."""
-    self.assertEquals(self.row.get('age'), 24)
-    self.assertEquals(self.row.get('badkey', 'raargh'), 'raargh')
+    self.assertEqual(self.row.get('age'), 24)
+    self.assertEqual(self.row.get('badkey', 'raargh'), 'raargh')
 
   def testUpdateKey(self):
     """ResultRow can have its values updated using dictionary assignment"""
     self.row['age'] = 28
-    self.assertEquals(self.row['age'], 28)
+    self.assertEqual(self.row['age'], 28)
 
   def testAddKey(self):
     """ResultRow can have field + value combinations added, like a dict"""
     self.row['role'] = 'developer'
-    self.assertEquals(self.row['role'], 'developer')
-    self.assertEquals(self.row[3], 'developer')
-    self.assertEquals(self.row.popitem(), ('role', 'developer'))
+    self.assertEqual(self.row['role'], 'developer')
+    self.assertEqual(self.row[3], 'developer')
+    self.assertEqual(self.row.popitem(), ('role', 'developer'))
 
   def testDeleteIndex(self):
     """ResultRow entries can be deleted using the index"""
     del self.row[1]
-    self.assertEquals(self.row.items(), [('name', 'Elmer'), ('age', 24)])
+    self.assertEqual(self.row.items(), [('name', 'Elmer'), ('age', 24)])
     self.assertRaises(sqlresult.FieldError, self.row.__getitem__, 'nationality')
 
   def testDeleteIndexError(self):
@@ -105,7 +105,7 @@ class ResultRowBasicOperation(unittest.TestCase):
   def testDeleteKey(self):
     """ResultRow entries can be deleted using the fieldname"""
     del self.row['nationality']
-    self.assertEquals(self.row.items(), [('name', 'Elmer'), ('age', 24)])
+    self.assertEqual(self.row.items(), [('name', 'Elmer'), ('age', 24)])
     self.assertRaises(sqlresult.FieldError, self.row.__getitem__, 'nationality')
 
   def testDeleteKeyError(self):
@@ -124,17 +124,17 @@ class ResultRowDataExtraction(unittest.TestCase):
 
   def testGetIterator(self):
     """ResultRow's iterator yields all the values stored."""
-    self.assertEquals(tuple(self.row), self.values)
+    self.assertEqual(tuple(self.row), self.values)
 
   def testGetFieldnames(self):
     """ResultRow's names property returns a list of all fieldnames stored."""
-    self.assertEquals(self.row.names, self.names)
+    self.assertEqual(self.row.names, self.names)
 
   def testGetItems(self):
     """ResultRow's item property return a list of all item pairs as tuples."""
-    self.assertEquals(
-        self.row.items(), zip(self.names, self.values))
-    self.assertEquals(
+    self.assertEqual(
+        self.row.items(), list(zip(self.names, self.values)))
+    self.assertEqual(
         dict(self.row.items()), dict(zip(self.names, self.values)))
 
 
@@ -150,7 +150,7 @@ class ResultRowEquality(unittest.TestCase):
     """ResultRow is equal to another ResultRow with the same contents."""
     other = sqlresult.ResultRow(self.names, self.values)
     self.assertNotEqual(id(self.row), id(other))
-    self.assertEquals(self.row, other)
+    self.assertEqual(self.row, other)
 
   def testNonEqualityWithNonResultRow(self):
     """ResultRow is not equal to a tuple or list with the same contents."""

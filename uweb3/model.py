@@ -3,14 +3,18 @@
 
 # Standard modules
 import configparser
-import os
-import sys
-import json
-import configparser
+import copy
+import datetime
+import email.utils
 import os
 import sys
 import hashlib
-
+import hmac
+import json
+import secrets
+import stat
+import tempfile
+import time
 
 class Error(Exception):
   """Superclass used for inheritance and external exception handling."""
@@ -38,365 +42,408 @@ class TransactionMixin:
   def autocommit(cls, connection, value):
     connection.autocommit(value)
 
-  @classmethod
-  def commit(cls, connection):
-    connection.commit()
+class SettingsManager(object):
+  """Read and update an INI configuration file."""
 
-  @classmethod
-  def rollback(cls, connection):
-    connection.rollback()
+  _TABLE = None
 
-class SettingsManager(TransactionMixin):
   def __init__(self, filename=None, path=None):
-    """Creates a ini file with the child class name
+    """Load an INI or CONF file, optionally relative to path.
 
-    Arguments:
-      % filename: str, optional
-      Name of the file, optionally without the extension will default to .ini
-      If not filename is given the class.__name__ will be used to look for the config file in the path
-      % path: str, Optional
-      Path to the config file, will be used if filename is relative, eg does not start with '/'
+    If filename is omitted, use the class name with its first letter
+    lowercased. Missing extensions default to .ini. A missing file is created, as in
+    previous uWeb3 releases. Existing configuration files may be read-only.
     """
-    self.options = None
-    extension = '' if filename and filename.endswith(('.ini', '.conf')) else '.ini'
-
-    if filename:
-      self.filename = f"{filename[:1].lower() + filename[1:] + extension}"
-    else:
-      self.filename = self.TableName() + extension
-
-    if path and not filename.startswith('/'):
-      self.file_location = os.path.join(path, self.filename)
-    else:
-      self.file_location = self.filename
-    self.__CheckPermissions()
-    if not os.path.isfile(self.file_location):
-      os.mknod(self.file_location)
-
-    self.mtime = None
+    if filename is None:
+      name = type(self).__name__
+      filename = name[0].lower() + name[1:]
+    filename = os.fspath(filename)
+    if not isinstance(filename, str) or not filename:
+      raise ValueError('A configuration filename is required')
+    if not filename.endswith(('.ini', '.conf')):
+      filename += '.ini'
+    self.filename = filename
+    self.file_location = os.path.abspath(os.path.join(path or '', filename))
+    self.options = {}
     self.config = configparser.ConfigParser()
+    self.mtime = None
+    self._file_signature = None
+
+    # Create an empty configuration without truncating an existing one.
+    try:
+      os.stat(self.file_location)
+    except FileNotFoundError:
+      try:
+        fd = os.open(self.file_location,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+      except FileExistsError:
+        pass
+      else:
+        os.close(fd)
     self.Read()
 
   @classmethod
   def TableName(cls):
-    """Returns the 'database' table name for the SettingsManager class.
+    """Settings are stored in files, not database tables."""
+    raise NotImplementedError('SettingsManager does not have a table')
 
-    If this is not explicitly defined by the class constant `_TABLE`, the return
-    value will be the class name with the first letter lowercased.
-    We stick to the same naming scheme as for more table like connectors even
-    though we use files instead of tables in this class.
-    """
-    if cls._TABLE:
-      return cls._TABLE
-    name = cls.__name__
-    return name[0].lower() + name[1:]
+  @staticmethod
+  def _FileSignature(info):
+    return (info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
 
-  def __CheckPermissions(self):
-    """Checks if SettingsManager can read/write to file."""
-    if not os.path.isfile(self.file_location):
-      return True
-    if not os.access(self.file_location, os.R_OK):
-      raise PermissionError(f"SettingsManager missing permissions to read file: {self.file_location}")
-    if not os.access(self.file_location, os.W_OK):
-      raise PermissionError(f"SettingsManager missing permissions to write to file: {self.file_location}")
-
-  def Create(self, section, key, value):
-    """Creates a section or/and key = value
-
-    Arguments:
-      @ section: str
-        Name of the section you want to create or append key = value to
-      @ key: str
-        Name of the key you want to create
-      @ value: str
-
-    Raises:
-      ValueError
-    """
-    if not self.options.get(section):
-      self.config.add_section(section)
-    else:
-      if self.config[section].get(key):
-        raise ValueError("key already exists")
-
-    self.config.set(section, key, value)
-    self._Write(False)
-    self.mtime = None
+  def _Publish(self, config, info=None):
+    # PageMaker and ConnectionManager may retain references to this mapping.
+    sections = config._sections
+    if sections is not self.options:
+      self.options.clear()
+      self.options.update(sections)
+      config._sections = self.options
+    self.config = config
+    self.mtime = info.st_mtime_ns if info is not None else None
+    self._file_signature = self._FileSignature(info) if info is not None else None
 
   def Read(self):
-    """Reads the config file and populates the options member
-    It uses the mtime to see if any re-reading is required
+    """Reload a changed file. Return True if loaded, False if unchanged."""
+    info = os.stat(self.file_location)
+    if not stat.S_ISREG(info.st_mode):
+      raise ValueError('Configuration must be a regular file')
+    if self.mtime is not None and self._FileSignature(info) == self._file_signature:
+      return False
 
-    Returns True if changes where detected, False if no re-read was needed."""
-    if not self.mtime:
-      curtime = os.path.getmtime(self.file_location)
-      if self.mtime and self.mtime == curtime:
-        return False
-      self.config.read(self.file_location)
-      self.options = self.config._sections
-      self.mtime = curtime
+    # Parse into a fresh object so deleted settings disappear, and a parse
+    # failure leaves the last successfully loaded configuration intact.
+    config = configparser.ConfigParser()
+    with open(self.file_location, 'r', encoding='utf-8') as configfile:
+      before = os.fstat(configfile.fileno())
+      config.read_file(configfile)
+      after = os.fstat(configfile.fileno())
+    if self._FileSignature(before) != self._FileSignature(after):
+      raise RuntimeError('Configuration changed while being read')
+
+    self._Publish(config, after)
     return True
+
+  def _EditableConfig(self):
+    # Notice external changes before editing and avoid publishing an edit
+    # until the write succeeds.
+    self.Read()
+    return copy.deepcopy(self.config)
+
+  def Create(self, section, key, value):
+    """Create a setting, refusing to overwrite an existing option."""
+    config = self._EditableConfig()
+    if not config.has_section(section) and section != config.default_section:
+      config.add_section(section)
+    if config.has_option(section, key):
+      raise ValueError('key already exists')
+    config.set(section, key, value)
+    self._Write(config=config)
 
   def Update(self, section, key, value):
-    """Updates ini file
-    After update reads file again and updates options attribute
-
-    Arguments:
-      @ section: str
-      @ key: str
-      @ value: str
-
-    Raises
-      TypeError: Option values must be string
-    """
-    if not self.options.get(section):
-      self.config.add_section(section)
-    self.config.set(section, key, value)
-    self._Write()
-    self.mtime = None
+    """Create or update a setting."""
+    config = self._EditableConfig()
+    if not config.has_section(section) and section != config.default_section:
+      config.add_section(section)
+    config.set(section, key, value)
+    self._Write(config=config)
 
   def Delete(self, section, key=None):
-    """Delete sections/keys from the INI file
-    Be aware, deleting a section that is not empty will remove all keys from that
-    given section
-
-    Arguments:
-      @ section: str
-        Name of the section
-      @ key: None / str
-        Name of the key you want to remove
-        If set to None (default) it will delete the supplied section
-    Raises:
-      configparser.NoSectionError
-    """
-    if key:
-      self.config.remove_option(section, key)
-    if not key:
-      self.config.remove_section(section)
-    self._Write()
-    self.mtime = None
+    """Delete an option, or an entire section if key is None."""
+    config = self._EditableConfig()
+    if key is None:
+      config.remove_section(section)
+    else:
+      config.remove_option(section, key)
+    self._Write(config=config)
     return True
 
-  def _Write(self, reread=True):
-    """Internal function to store the current config to file"""
-    with open(self.file_location, 'w') as configfile:
-      self.config.write(configfile)
+  def _Write(self, reread=True, config=None):
+    """Store settings atomically, retaining existing file permissions.
+
+    Atomic replacement protects readers against partial writes. It is not
+    a multi-process read/modify/write lock.
+    """
+    if config is None:
+      config = self.config
+    # Follow trusted, administrator-configured symlinks, rather than
+    # replacing the link itself when publishing the new contents.
+    target = os.path.realpath(self.file_location)
+    info = os.stat(target)
+    if not stat.S_ISREG(info.st_mode):
+      raise ValueError('Configuration must be a regular file')
+    if not os.access(target, os.W_OK):
+      raise PermissionError('SettingsManager missing permissions to write file: %s'
+                            % self.file_location)
+    fd, temporary = tempfile.mkstemp(prefix='.settings-', dir=os.path.dirname(target))
+    try:
+      with os.fdopen(fd, 'w', encoding='utf-8') as configfile:
+        config.write(configfile)
+        configfile.flush()
+        if hasattr(os, 'fchown'):
+          current = os.fstat(configfile.fileno())
+          if (current.st_uid, current.st_gid) != (info.st_uid, info.st_gid):
+            os.fchown(configfile.fileno(), info.st_uid, info.st_gid)
+        os.chmod(temporary, stat.S_IMODE(info.st_mode))
+        os.fsync(configfile.fileno())
+
+      if self._FileSignature(os.stat(self.file_location)) != self._file_signature:
+        raise RuntimeError('Configuration changed before write; reload and retry')
+      os.replace(temporary, target)
+    finally:
+      if os.path.exists(temporary):
+        os.unlink(temporary)
+
+    self.mtime = None
     if reread:
       return self.Read()
+    self._Publish(config)
     return True
 
 
-class SecureCookie(TransactionMixin):
-  """The secureCookie class works just like other data abstraction classes,
-  except that it stores its data in client side cookies that are signed with a
-  server side secret to avoid tampering by the end-user.
 
-  Subclass this class with your own class to create signed cookie objects. The
-  name for your class will reflect the name for the cookie in the cookie.
+class SecureCookie(object):
+  """Stateless, signed JSON cookies with a CRUD-style interface.
+  The contents are authenticated, not encrypted. A valid cookie indicates
+  that an issuer with the application's signing secret issued the contents;
+  it does not establish that the referenced database record still exists.
+
+  Subclasses use their table name as the cookie name and signing purpose.
+  Override COOKIE_ATTRIBUTES to specify browser scope and policy.
   """
 
-  HASHTYPE = 'ripemd160'
+  HASHTYPE = 'sha256'
   _TABLE = None
   _CONNECTOR = 'signedCookie'
+  _VERSION = 'v1'
+  _MAX_TOKEN_LENGTH = 4095
+  COOKIE_ATTRIBUTES = {
+      'path': '/',
+      'secure': True,
+      'httponly': True,
+      'samesite': 'Lax',
+  }
 
   def __init__(self, connection):
-    """Create a new SecureCookie instance."""
+    """Wrap the request-local cookie mapping supplied by the connector."""
     self.connection = connection
-    self.request = connection.request_object
-    self.cookies = connection.cookies
-    self.cookie_salt = connection.cookie_salt
-    self.debug = self.connection.debug
-    self._rawcookie = None
+    self.request, self.cookies, self.cookie_salt = connection
+    self.debug = getattr(connection, 'debug', False)
     if self.debug:
       print('current cookies (unvalidated) for request:', self.cookies)
 
+    if isinstance(self.cookie_salt, str):
+      self._signing_key = self.cookie_salt.encode('utf-8')
+    elif isinstance(self.cookie_salt, (bytes, bytearray)):
+      self._signing_key = bytes(self.cookie_salt)
+    else:
+      raise TypeError('Cookie signing secret must be text or bytes')
+    if not self._signing_key:
+      raise ValueError('Cookie signing secret must not be empty')
+
+    self._attrs = dict(SecureCookie.COOKIE_ATTRIBUTES)
+    self._attrs.update(self.COOKIE_ATTRIBUTES)
+    if sys.version_info < (3, 8):
+      self._attrs.pop('samesite', None)
+    for key in ('max_age', 'max-age', 'expires'):
+      self._attrs.pop(key, None)
+
+    self._cached_token = None
+    self._rawcookie = ''
+    self._valid = False
+    self._expires = None
+
   def __str__(self):
-    """Returns the cookie's value if it was valid and untampered with."""
     return str(self.rawcookie)
 
   @classmethod
   def TableName(cls):
-    """Returns the 'database' table name for the SecureCookie class.
-
-    If this is not explicitly defined by the class constant `_TABLE`, the return
-    value will be the class name with the first letter lowercased.
-    We stick to the same naming scheme as for more table like connectors even
-    though we use cookies instead of tables in this class.
-    """
+    """Return the cookie name, derived from the class unless overridden."""
     if cls._TABLE:
       return cls._TABLE
     name = cls.__name__
     return name[0].lower() + name[1:]
 
   @property
+  def valid(self):
+    """Whether an authentic, unexpired cookie is present."""
+    self._Refresh()
+    return self._valid
+
+  @property
   def rawcookie(self):
-    """Reads the request cookie, checks if it was signed correctly and return
-    the value, or returns False"""
-    if not self._rawcookie is None:
-      return self._rawcookie
-    name = self.TableName()
-    if name in self.cookies and self.cookies[name]:
-      isValid, value = self.__ValidateCookieHash(self.cookies[name])
-      if isValid:
-        self._rawcookie = value
-        return value
-      if self.debug:
-        print('Secure cookie "%s" was tampered with and thus invalid. content was: %s ' % (name, self.cookies[name]))
-    if self.debug:
-      print('Secure cookie "%s" was not present.' % name)
-    self._rawcookie = ''
+    """Return decoded JSON data, or the legacy empty string if invalid.
+
+    Use valid to distinguish a missing cookie from a valid falsy JSON value.
+    """
+    self._Refresh()
     return self._rawcookie
+
+  def Read(self):
+    """Return the current decoded cookie data."""
+    return self.rawcookie
 
   @classmethod
   def Create(cls, connection, data, **attrs):
-    """Creates a secure cookie
+    """Issue a new signed cookie and return a request-local model instance.
 
-    Arguments:
-      @ data: dict
-        Needs to have a key called __name with value of how you want to name the 'table'
-      % only_return_hash: boolean
-        If this is set it will just return the hash of the cookie. This is used to
-        validate the cookies hash
-      % update: boolean
-        Used to update the cookie. Updating actually means deleting and setting a new
-        one. This attribute is used by the update method from this class
-      % expires: str ~~ None
-        The date + time when the cookie should expire. The format should be:
-        "Wdy, DD-Mon-YYYY HH:MM:SS GMT" and the time specified in UTC.
-        The default means the cookie never expires.
-        N.B. Specifying both this and `max_age` leads to undefined behavior.
-      % path: str ~~ '/'
-        The path for which this cookie is valid. This default ('/') is different
-        from the rule stated on Wikipedia: "If not specified, they default to
-        the domain and path of the object that was requested".
-      % domain: str ~~ None
-        The domain for which the cookie is valid. The default is that of the
-        requested domain.
-      % max_age: int
-        The number of seconds this cookie should be used for. After this period,
-        the cookie should be deleted by the client.
-        N.B. Specifying both this and `expires` leads to undefined behavior.
-      % secure: boolean
-        When True, the cookie is only used on https connections.
-      % httponly: boolean
-        When True, the cookie is only used for http(s) requests, and is not
-        accessible through Javascript (DOM).
-
-    Raises:
-      ValueError: When cookie with name already exists
+    As in older versions, creating an existing cookie replaces its value.
+    Keyword attributes are passed to Request.AddCookie. max_age (seconds)
+    or expires (HTTP date) also sets an authenticated server-side deadline.
     """
-    cls.connection = connection
-    cls.request = connection.request_object
-    cls.cookies = connection.cookies
-    cls.cookie_salt = connection.cookie_salt
-    name = cls.TableName()
-    cls._rawcookie = data
-
-    hashed = cls.__CreateCookieHash(cls, data)
-    cls.cookies[name] = hashed
-    cls.connection.insert(name, hashed, **attrs)
-    return cls
+    cookie = cls(connection)
+    attributes = {}
+    expiry_keys = ('max_age', 'max-age', 'expires')
+    # Explicit lifetime arguments override the subclass's lifetime defaults.
+    if not any(key in attrs for key in expiry_keys):
+      attributes.update((key, cookie.COOKIE_ATTRIBUTES[key])
+                        for key in expiry_keys if key in cookie.COOKIE_ATTRIBUTES)
+    attributes.update(attrs)
+    cookie._Store(data, attributes)
+    return cookie
 
   def Update(self, data, **attrs):
-    """"Updates a secure cookie
-    Keep in mind that the actual cookie's value is avilable from the next
-    request. After calling this method it will update the cookie attribute to
-    the new value however.
+    """Replace a valid cookie, preserving its signed expiry unless overridden."""
+    if not self.valid:
+      raise ValueError("No valid cookie with name `{}` found".format(self.TableName()))
+    self._Store(data, attrs, previous_expiry=self._expires)
+    return self
 
-    Arguments:
-      @ data: dict
-        Needs to have a key called __name with value of how you want to name the 'table'
-      % only_return_hash: boolean
-        If this is set it will just return the hash of the cookie. This is used to
-        validate the cookies hash
-      % update: boolean
-        Used to update the cookie. Updating actually means deleting and setting a new
-        one. This attribute is used by the update method from this class
-      % expires: str ~~ None
-        The date + time when the cookie should expire. The format should be:
-        "Wdy, DD-Mon-YYYY HH:MM:SS GMT" and the time specified in UTC.
-        The default means the cookie never expires.
-        N.B. Specifying both this and `max_age` leads to undefined behavior.
-      % path: str ~~ '/'
-        The path for which this cookie is valid. This default ('/') is different
-        from the rule stated on Wikipedia: "If not specified, they default to
-        the domain and path of the object that was requested".
-      % domain: str ~~ None
-        The domain for which the cookie is valid. The default is that of the
-        requested domain.
-      % max_age: int
-        The number of seconds this cookie should be used for. After this period,
-        the cookie should be deleted by the client.
-        N.B. Specifying both this and `expires` leads to undefined behavior.
-      % secure: boolean
-        When True, the cookie is only used on https connections.
-      % httponly: boolean
-        When True, the cookie is only used for http(s) requests, and is not
-        accessible through Javascript (DOM).
+  def Delete(self, **attrs):
+    """Expire the browser cookie and remove it from this request's mapping.
 
-    Raises:
-      ValueError: When no cookie with given name found
+    For a cookie issued with a custom path or domain, supply the same scope
+    here, or configure it consistently on the subclass.
     """
     name = self.TableName()
-    if not self.rawcookie:
-      raise ValueError("No valid cookie with name `{}` found".format(name))
-    self._rawcookie = data
-    hashed = self.__CreateCookieHash(data)
-    self.cookies[name] = hashed
-    self.connection.update(name, hashed, **attrs)
+    attributes = dict(self._attrs)
+    attributes.update(attrs)
+    attributes.pop('max-age', None)
+    attributes['max_age'] = 0
+    attributes['expires'] = 'Thu, 01 Jan 1970 00:00:00 GMT'
+    # Request.DeleteCookie does not currently support path/domain attributes.
+    self.request.AddCookie(name, '', **attributes)
+    self.cookies.pop(name, None)
+    self._cached_token = None
+    self._rawcookie = ''
+    self._valid = False
+    self._expires = None
 
-  def Delete(self):
-    """Deletes cookie based on name
-    The cookie is no longer in the session after calling this method
-    """
+  def _Refresh(self):
+    """Validate a changed request cookie and recheck cached expiry."""
+    token = self.cookies.get(self.TableName())
+    if token != self._cached_token:
+      self._cached_token = token
+      self._valid, self._rawcookie, self._expires = self._Validate(token)
+    if self._valid and self._expires is not None and time.time() >= self._expires:
+      self._valid, self._rawcookie = False, ''
+
+  @staticmethod
+  def _Expiry(attributes, previous_expiry):
+    """Normalize cookie age/date attributes and return the signed deadline."""
+    missing = object()
+    max_age = attributes.pop('max_age', missing)
+    alternate = attributes.pop('max-age', missing)
+    if max_age is not missing and alternate is not missing:
+      raise ValueError('Specify max_age or max-age, not both')
+    if max_age is missing:
+      max_age = alternate
+    expires = attributes.pop('expires', missing)
+
+    if max_age is not missing and max_age is not None:
+      if type(max_age) is int:
+        seconds = max_age
+      elif isinstance(max_age, str):
+        seconds = int(max_age)
+      else:
+        raise ValueError('max_age must be an integer number of seconds')
+      deadline = int(time.time()) + seconds
+      attributes['max_age'] = seconds
+    elif expires is not missing and expires is not None:
+      if isinstance(expires, datetime.datetime):
+        date = expires
+      elif isinstance(expires, str):
+        date = email.utils.parsedate_to_datetime(expires)
+      else:
+        raise ValueError('expires must be an HTTP date or datetime')
+      if date.tzinfo is None:
+        date = date.replace(tzinfo=datetime.timezone.utc)
+      deadline = int(date.timestamp())
+    elif max_age is not missing or expires is not missing:
+      deadline = None
+    else:
+      deadline = previous_expiry
+
+    if deadline is not None:
+      attributes['expires'] = email.utils.formatdate(deadline, usegmt=True)
+    return deadline
+
+  def _Store(self, data, attrs, previous_expiry=None):
+    """Issue a cookie, updating local state only after the header succeeds."""
+    attributes = dict(self._attrs)
+    attributes.update(attrs)
+    deadline = self._Expiry(attributes, previous_expiry)
+    token = self._CreateToken(data, deadline)
     name = self.TableName()
-    self.connection.delete(name)
-    self._rawcookie = None
+    self.request.AddCookie(name, token, **attributes)
+    self.cookies[name] = token
+    self._attrs = {key: value for key, value in attributes.items()
+                   if key not in ('max_age', 'max-age', 'expires')}
+    # Decode the issued token instead of holding a reference to caller data.
+    self._cached_token = None
+    self._Refresh()
 
-  def __CreateCookieHash(self, data):
-    data = str(json.dumps(data))
-    h = hashlib.new(self.HASHTYPE)
-    h.update((data + self.cookie_salt).encode('utf-8'))
-    return '{}+{}'.format(h.hexdigest(), self._encode(data))
+  def _Signature(self, signed):
+    """Authenticate the format, cookie name and exact encoded payload."""
+    name = self.TableName().encode('utf-8')
+    message = (b'uweb3.securecookie\x00' + name + b'\x00' +
+               signed.encode('ascii'))
+    # v1 fixes the algorithm; never negotiate it using client-provided data.
+    return hmac.new(self._signing_key, message, digestmod='sha256').hexdigest()
 
-  def __ValidateCookieHash(self, cookie):
-    """Takes a cookie and validates it
+  def _CreateToken(self, data, expires):
+    """Serialize a JSON envelope and sign its encoded representation."""
+    payload = json.dumps({'data': data, 'exp': expires}, ensure_ascii=True,
+                         separators=(',', ':'), allow_nan=False)
+    signed = self._VERSION + '.' + self._encode(payload)
+    token = signed + '.' + self._Signature(signed)
+    # Request.AddCookie applies its outgoing cookie length limit.
+    return token
 
-    Arguments:
-      @ str: A hashed cookie from the `__CreateCookieHash` method
-    """
-    if not cookie:
-      return None
+  def _Validate(self, token):
+    """Authenticate a token before decoding its JSON payload."""
+    invalid = (False, '', None)
+    if (not isinstance(token, str) or not token or
+        len(token) > self._MAX_TOKEN_LENGTH):
+      return invalid
     try:
-      data = json.loads(self._decode(cookie.rsplit('+', 1)[1]))
-    except Exception:
-      print('Cookie contents could not be loaded as Json')
-      return (False, None)
-
-    if cookie == self.__CreateCookieHash(data):
-      return (True, data)
-    print('Cookie contents could not be verified as hash is different')
-    return (False, None)
+      version, payload, signature = token.split('.')
+      if version != self._VERSION or len(signature) != 64:
+        return invalid
+      signed = version + '.' + payload
+      if not hmac.compare_digest(signature, self._Signature(signed)):
+        return invalid
+      envelope = json.loads(self._decode(payload))
+      if not isinstance(envelope, dict) or set(envelope) != {'data', 'exp'}:
+        return invalid
+      expires = envelope['exp']
+      if expires is not None and (type(expires) is not int or time.time() >= expires):
+        return invalid
+      return True, envelope['data'], expires
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+      return invalid
 
   @staticmethod
   def _encode(data):
-    """Encode cookie values per RFC 6265
-    http://www.ietf.org/rfc/rfc6265.txt
-
-    We elect to only encode the control chars for the cookie spec, and not the
-    whole cookie content.
-    """
-    return data.replace('%', "%25").replace('"', "%22").replace(",", "%27").replace('{', "%7B").replace('}', "%7D").replace('=', "%3D")
+    """Encode UTF-8 data as URL-safe Base64 without padding."""
+    return base64.urlsafe_b64encode(data.encode('utf-8')).decode('ascii').rstrip('=')
 
   @staticmethod
   def _decode(data):
-    """decode cookie values per RFC 6265
-    http://www.ietf.org/rfc/rfc6265.txt
+    """Decode URL-safe Base64 data."""
+    padded = data + '=' * (-len(data) % 4)
+    return base64.b64decode(padded, altchars=b'-_', validate=True).decode('utf-8')
 
-    We elect to only decode the control chars for the cookie spec, and not the
-    whole cookie content.
-    """
-    return data.replace("%22", '"').replace("%27", ",").replace("%7B", '{').replace("%7D", '}').replace("%3D", '=').replace("%25", '%')
 
 # Record classes have many methods, this is not an actual problem.
 # pylint: disable=R0904
@@ -432,7 +479,7 @@ class BaseRecord(TransactionMixin, dict):
       # Adding classes at runtime is pretty rare, but fails this code.
       BaseRecord._SUBTYPES = dict(RecordTableNames())
     self.connection = connection
-    self._record = self._DataRecord()
+    self._record = copy.deepcopy(self._DataRecord())
     # _PostInit hook should run after making a live copy of the data, so that
     # mirrored data transforms between _PostInit and _PreSave will not trigger
     # the record to be updated on saves where the data hasn't actually changed.
@@ -452,18 +499,34 @@ class BaseRecord(TransactionMixin, dict):
     relations loaded, only the primary key value will be compared to the value
     in the other Record.
     """
+    return self._Equals(other, set())
+
+  def _Equals(self, other, seen):
+    if self is other:
+      return True
     if type(self) != type(other):
-      return False  # Types must be the same.
-    elif not (self.key == other.key is not None):
-      return False  # Records should have the same non-None primary key value.
-    elif len(self) != len(other):
-      return False  # Records must contain the same number of objects.
-    for key, value in self.items():
-      other_value = other[key]
-      if isinstance(value, BaseRecord) != isinstance(other_value, BaseRecord):
-        # Only one of the two is a BaseRecord instance
-        if (isinstance(value, BaseRecord) and value.key != other_value or
-            isinstance(other_value, BaseRecord) and other_value.key != value):
+      return False
+    try:
+      key = self.key
+      other_key = other.key
+    except KeyError:
+      return False
+    if key is None or key != other_key:
+      return False
+    if dict.keys(self) != dict.keys(other):
+      return False
+    pair = (id(self), id(other))
+    if pair in seen:
+      return True
+    seen.add(pair)
+    # Compare already-loaded values without issuing new foreign queries.
+    for field, value in dict.items(self):
+      other_value = dict.__getitem__(other, field)
+      if isinstance(value, BaseRecord) and isinstance(other_value, BaseRecord):
+        if not value._Equals(other_value, seen):
+          return False
+      elif isinstance(value, BaseRecord) or isinstance(other_value, BaseRecord):
+        if self._ValueOrPrimary(value) != self._ValueOrPrimary(other_value):
           return False
       elif value != other_value:
         return False
@@ -634,7 +697,7 @@ class BaseRecord(TransactionMixin, dict):
 
     For deleting an unloaded object, use the classmethod `DeletePrimary`.
     """
-    if not self._PreDelete():
+    if self._PreDelete() is False:
       return False
     self.DeletePrimary(self.connection, self.key)
     self._record.clear()
@@ -707,7 +770,8 @@ class BaseRecord(TransactionMixin, dict):
     sql_record = self._DataRecord()
     return {
         key: value
-        for key, value in sql_record.items() if self._record.get(key) != value
+        for key, value in sql_record.items()
+        if key not in self._record or self._record[key] != value
     }
 
   def _DataRecord(self):
@@ -719,9 +783,15 @@ class BaseRecord(TransactionMixin, dict):
   @staticmethod
   def _ValueOrPrimary(value):
     """Returns the value, or its primary key value if it's a Record."""
+    seen = set()
     while isinstance(value, BaseRecord):
-      if hasattr(value, '_RECORD_KEY') and value._RECORD_KEY:
-        value = value[value._RECORD_KEY]
+      if id(value) in seen:
+        raise Error('Circular record key reference')
+      seen.add(id(value))
+      if isinstance(value, VersionedRecord):
+        value = dict.get(value, value.RecordKey())
+      elif getattr(value, '_RECORD_KEY', None):
+        value = dict.get(value, value._RECORD_KEY)
       else:
         value = value.key
     return value
@@ -748,9 +818,9 @@ class BaseRecord(TransactionMixin, dict):
     stored by their primary key.
     """
     if isinstance(self._PRIMARY_KEY, tuple):
-      record = self._DataRecord()
-      return tuple(record[key] for key in self._PRIMARY_KEY)
-    return self.get(self._PRIMARY_KEY)
+      return tuple(self._ValueOrPrimary(dict.__getitem__(self, key))
+                   for key in self._PRIMARY_KEY)
+    return dict.get(self, self._PRIMARY_KEY)
   # pylint: enable=E0202
 
   # Pylint doesn't understand property setters at all.
@@ -758,9 +828,9 @@ class BaseRecord(TransactionMixin, dict):
   @key.setter
   def key(self, value):
     """Sets the value of the primary key."""
-    if isinstance(value, tuple):
-      if len(value) != len(self._PRIMARY_KEY):
-        raise ValueError('Not enough values for compound key.')
+    if isinstance(self._PRIMARY_KEY, tuple):
+      if not isinstance(value, tuple) or len(value) != len(self._PRIMARY_KEY):
+        raise ValueError('Incorrect number of values for compound key.')
       for key, key_val in zip(self._PRIMARY_KEY, value):
         self[key] = key_val
     else:
@@ -897,10 +967,9 @@ class Record(BaseRecord):
   #
   def get(self, key, default=None):
     """Returns the value for `key` if its present, otherwise `default`."""
-    try:
-      return self[key]
-    except KeyError:
+    if key not in self:
       return default
+    return self[key]
 
   def pop(self, field, *default):
     """Pops the value corresponding to the field from the Record.
@@ -977,8 +1046,9 @@ class Record(BaseRecord):
     if not isinstance(parent, Record):
       raise TypeError('parent argument should be a Record type.')
     relation_field = relation_field or parent.TableName()
-    relation_value = parent.connection.EscapeValues(cls._ValueOrPrimary(parent))
-    qry_conditions = ['`%s` = %s' % (relation_field, relation_value)]
+    relation_value = parent.connection.EscapeLiteral(cls._ValueOrPrimary(parent))
+    qry_conditions = ['%s = %s' % (parent.connection.EscapeIdentifier(relation_field),
+                                     relation_value)]
     if conditions:
       if isinstance(conditions, str):
         qry_conditions.append(conditions)
@@ -1050,9 +1120,9 @@ class Record(BaseRecord):
     """
     relation_field = relation_field or self.TableName()
     with self.connection as cursor:
-      safe_key = self.connection.EscapeValues(self.key)
+      safe_key = self.connection.EscapeLiteral(self.key)
       cursor.Delete(table=child_class.TableName(),
-                    conditions='`%s`=%s' % (relation_field, safe_key))
+                    conditions='%s=%s' % (self.connection.EscapeIdentifier(relation_field), safe_key))
 
   @classmethod
   def _PrimaryKeyCondition(cls, connection, value):
@@ -1064,12 +1134,13 @@ class Record(BaseRecord):
       if len(value) != len(cls._PRIMARY_KEY):
         raise ValueError('Not enough values (%d) for compound key.', len(value))
       values = tuple(map(cls._ValueOrPrimary, value))
-      return ' AND '.join('`%s` = %s' % (field, value) for field, value
-                   in zip(cls._PRIMARY_KEY, connection.EscapeValues(values)))
-    return '`%s`.`%s` = %s' % (
-        cls.TableName(),
-        cls._PRIMARY_KEY,
-        connection.EscapeValues(cls._ValueOrPrimary(value)))
+      return ' AND '.join('%s = %s' % (connection.EscapeIdentifier(field), literal)
+                          for field, literal in
+                          zip(cls._PRIMARY_KEY, connection.EscapeSequence(values)))
+    return '%s.%s = %s' % (
+        connection.EscapeField(cls.TableName()),
+        connection.EscapeIdentifier(cls._PRIMARY_KEY),
+        connection.EscapeLiteral(cls._ValueOrPrimary(value)))
 
   def _RecordCreate(self, cursor):
     """Inserts the record's current values in the database as a new record.
@@ -1084,15 +1155,18 @@ class Record(BaseRecord):
         if auto_inc_field:
           raise ValueError('No value for compound key field(s): %s' % (
               ', '.join(map(repr, auto_inc_field))))
-        return cursor.Insert(table=self.TableName(), values=values)
+        result = cursor.Insert(table=self.TableName(), values=values)
+        self._record = copy.deepcopy(self._DataRecord())
+        return result
       # Single-column key case
       result = cursor.Insert(table=self.TableName(), values=values)
       if result.insertid:
-        self._record[self._PRIMARY_KEY] = self.key = result.insertid
+        self.key = result.insertid
+      self._record = copy.deepcopy(self._DataRecord())
     except cursor.OperationalError as err_obj:
-      if err_obj.args[0] == 1054 or 'column':
-        raise BadFieldError(err_obj)
-      raise DatabaseError(err_obj)
+      if err_obj.args and err_obj.args[0] == 1054:
+        raise BadFieldError(err_obj.args[1] if len(err_obj.args) > 1 else str(err_obj)) from err_obj
+      raise DatabaseError(err_obj) from err_obj
 
   def _RecordUpdate(self, cursor):
     """Updates the existing database entry with the record's current values.
@@ -1105,16 +1179,17 @@ class Record(BaseRecord):
         primary = tuple(self._record[key] for key in self._PRIMARY_KEY)
       else:
         primary = self._record[self._PRIMARY_KEY]
+    except KeyError:
+      raise Error('Cannot update record without pre-existing primary key.') from None
+    try:
       cursor.Update(
           table=self.TableName(),
           values=self._Changes(),
           conditions=self._PrimaryKeyCondition(self.connection, primary))
-    except KeyError:
-      raise Error('Cannot update record without pre-existing primary key.')
     except cursor.OperationalError as err_obj:
-      if err_obj.args[0] == 1054 or 'column' in err_obj.args[0]:
-        raise BadFieldError(err_obj)
-      raise DatabaseError(err_obj)
+      if err_obj.args and err_obj.args[0] == 1054:
+        raise BadFieldError(err_obj.args[1] if len(err_obj.args) > 1 else str(err_obj)) from err_obj
+      raise DatabaseError(err_obj) from err_obj
 
   def _SaveForeign(self, cursor):
     """Recursively saves all nested Record instances."""
@@ -1133,12 +1208,18 @@ class Record(BaseRecord):
     The constraint with which the record is updated is the name and value of the
     Record's primary key (`self._PRIMARY_KEY` and `self.key` resp.)
     """
-    self._PreSave(cursor)
+    if self._PreSave(cursor) is False:
+      return False
     difference = self._Changes()
     if difference:
       self._RecordUpdate(cursor)
-      self._record.update(difference)
+      # Versioned inserts may have assigned a different physical key.
+      current = self._DataRecord()
+      self._record.update(copy.deepcopy({
+          key: current[key] for key in difference if key in current
+      }))
     self._PostSave(cursor)
+    return True
 
   # ############################################################################
   # Public methods for creation, deletion and storing Record objects.
@@ -1149,7 +1230,8 @@ class Record(BaseRecord):
     with connection as cursor:
       # Accessing protected members of a foreign class.
       # pylint: disable=W0212
-      record._PreCreate(cursor)
+      if record._PreCreate(cursor) is False:
+        return False
       record._RecordCreate(cursor)
       record._PostCreate(cursor)
     return record
@@ -1219,14 +1301,11 @@ class Record(BaseRecord):
     if search:
       group = '%s.%s' % (cls.TableName(), (cls.RecordKey() if getattr(cls, "RecordKey", None) else cls._PRIMARY_KEY))
       tables, searchconditions = cls._GetSearchQuery(connection, tables, search)
-      if conditions:
-        if type(conditions) == list:
-          conditions.extend(searchconditions)
-        else:
-          searchconditions.append(conditions)
-          conditions = searchconditions
+      if isinstance(conditions, str):
+        conditions = [conditions]
       else:
-        conditions = searchconditions
+        conditions = list(conditions or ())
+      conditions.extend(searchconditions)
     cacheable = False
     if not offset or offset < 0:
       offset = 0
@@ -1267,42 +1346,55 @@ class Record(BaseRecord):
     with self.connection as cursor:
       if save_foreign:
         self._SaveForeign(cursor)
-      self._SaveSelf(cursor)
+      if self._SaveSelf(cursor) is False:
+        return False
     return self
   # pylint: enable=W0221
 
   @classmethod
   def _GetSearchQuery(cls, connection, tables, search):
-    """Extracts table information from the searchable columns list."""
+    """Extract table information from the searchable columns list."""
     conditions = []
-    like = 'like "%%%s%%"' % connection.EscapeValues(search.strip())[1:-1]
+    # The generic model search is literal text, not a user-supplied SQL pattern.
+    like = "like %s ESCAPE '!'" % connection.EscapeLikePattern(
+        search.strip(), prefix=True, suffix=True)
     searchconditions = []
     thistable = cls.TableName()
+    tables = [tables] if isinstance(tables, str) else list(tables)
+    if not hasattr(BaseRecord, '_SUBTYPES'):
+      BaseRecord._SUBTYPES = dict(RecordTableNames())
     for column in cls.SEARCHABLE_COLUMNS:
       if '.' not in column:
-        searchconditions.append('`%s`.`%s` %s' % (thistable, column, like))
+        searchconditions.append('%s.%s %s' % (connection.EscapeField(thistable),
+                                              connection.EscapeIdentifier(column), like))
         continue
-      classname, column = column.split('.', 1)
-      othertable = cls._SUBTYPES[classname]
-      othertable_name = othertable.TableName()
-      if (othertable_name != thistable and
-          othertable_name not in tables):
-        fkey = cls._FOREIGN_RELATIONS.get(classname, False)
-        key = othertable._PRIMARY_KEY
-        if fkey and fkey.get('LookupKey', False):
-          key = fkey.get('LookupKey')
-        elif getattr(othertable, "RecordKey", None):
-          key = othertable.RecordKey()
-        # add the cross table join
-        #TODO use referenced field, instead of just the othertable name
-        conditions.append('`%s`.`%s` = `%s`.`%s`' % (thistable,
-            othertable_name,
-            othertable_name,
-            key))
-        tables.append(othertable_name)
-      searchconditions.append('`%s`.`%s` %s' % (othertable_name,
-          column, like))
-
+      field, column = column.split('.', 1)
+      relation = cls._FOREIGN_RELATIONS.get(field)
+      lookup_key = relation.get('LookupKey') if isinstance(relation, dict) else None
+      other_cls = relation.get('class') if isinstance(relation, dict) else relation
+      if other_cls is None:
+        other_cls = cls._SUBTYPES.get(field)
+      if isinstance(other_cls, str):
+        other_cls = getattr(sys.modules[cls.__module__], other_cls)
+      if not isinstance(other_cls, type) or not issubclass(other_cls, Record):
+        raise ValueError('Invalid searchable relation: %s' % field)
+      if other_cls._CONNECTOR != cls._CONNECTOR:
+        raise ValueError('Search joins must use the same connector')
+      othertable = other_cls.TableName()
+      if othertable != thistable and othertable not in tables:
+        key = lookup_key or (other_cls.RecordKey()
+                            if issubclass(other_cls, VersionedRecord)
+                            else other_cls._PRIMARY_KEY)
+        if isinstance(key, tuple):
+          raise ValueError('Search joins require a single-column lookup key')
+        conditions.append('%s.%s = %s.%s' %
+                          (connection.EscapeField(thistable), connection.EscapeIdentifier(field),
+                           connection.EscapeField(othertable), connection.EscapeIdentifier(key)))
+        tables.append(othertable)
+      searchconditions.append('%s.%s %s' % (connection.EscapeField(othertable),
+                                            connection.EscapeIdentifier(column), like))
+    if not searchconditions:
+      raise ValueError('No searchable columns configured for %s' % thistable)
     conditions.append('(%s)' % ' or '.join(searchconditions))
     return tables, conditions
 
@@ -1319,10 +1411,10 @@ class Record(BaseRecord):
         dict: dictionary representation of the record.
       """
     record_dict = {}
-    record = self if complete else dict(record)
+    record = self if complete else dict(self)
     for key, value in record.items():
       if isinstance(value, BaseRecord):
-        if complete and recursive:
+        if complete and recursive and hasattr(value, '__json__'):
           record_dict[key] = value.__json__(complete=True, recursive=True)
         else:
           record_dict[key] = dict(value)
@@ -1372,12 +1464,12 @@ class VersionedRecord(Record):
     Returns:
       Record: The newest record for the given identifier.
     """
-    safe_id = connection.EscapeValues(identifier)
+    safe_id = connection.EscapeLiteral(identifier)
 
     with connection as cursor:
       record = cursor.Select(
           table=cls.TableName(), order=[(cls._PRIMARY_KEY, True)],
-          conditions='`%s`=%s' % (cls.RecordKey(), safe_id), limit=1)
+          conditions='%s=%s' % (connection.EscapeIdentifier(cls.RecordKey()), safe_id), limit=1)
     if not record:
       raise NotExistError('There is no %r for identifier %r' % (
           cls.__name__, identifier))
@@ -1423,59 +1515,40 @@ class VersionedRecord(Record):
     """
     if not tables:
       tables = [cls.TableName()]
-    if fields:
-      if fields != '*':
-        if isinstance(fields, str):
-          fields = connection.EscapeField(fields)
-        else:
-          fields = ', '.join(connection.EscapeField(fields))
-    else:
+    if not fields:
       fields = "%s.*" % cls.TableName()
     if search:
       search = search.strip()
       tables, searchconditions = cls._GetSearchQuery(connection, tables, search)
-      if conditions:
-        if type(conditions) == list:
-          conditions.extend(searchconditions)
-        else:
-          searchconditions.append(conditions)
-          conditions = searchconditions
+      if isinstance(conditions, str):
+        conditions = [conditions]
       else:
-        conditions = searchconditions
-    field_escape = connection.EscapeField if escape else lambda x: x
-    if yield_unlimited_total_first and limit is not None:
-      totalcount = 'SQL_CALC_FOUND_ROWS'
-    else:
-      totalcount = ''
+        conditions = list(conditions or ())
+      conditions.extend(searchconditions)
     cacheable = False
     if hasattr(cls, '_addToCache'):
       #TODO dont cache partial / multi-table objects
       cacheable = True
       connection.modelcache['_stats']['queries'].append('%s VersionedRecord.List' % cls.TableName())
     with connection as cursor:
-      records = cursor.Execute("""
-          SELECT %(totalcount)s %(fields)s
-          FROM %(tables)s
-          JOIN (SELECT MAX(`%(primary)s`) AS `max`
-                FROM `%(table)s`
-                GROUP BY `%(record_key)s`) AS `versions`
-              ON (`%(table)s`.`%(primary)s` = `versions`.`max`)
-          WHERE %(conditions)s
-          %(order)s
-          %(limit)s
-          """ % {'totalcount': totalcount,
-                 'primary': cls._PRIMARY_KEY,
-                 'record_key': cls.RecordKey(),
-                 'fields': fields,
-                 'table': cls.TableName(),
-                 'tables': cursor._StringTable(tables, field_escape),
-                 'conditions': cursor._StringConditions(conditions,
-                                                      field_escape),
-                 'order': cursor._StringOrder(order, field_escape),
-                 'limit': cursor._StringLimit(limit, offset)})
-    if yield_unlimited_total_first and limit is not None:
-      with connection as cursor:
-        records.affected = cursor._Execute('SELECT FOUND_ROWS()')[0][0]
+      field_escape = connection.EscapeField if escape else cursor.NoEscapeField
+      query = """SELECT %(fields)s
+          FROM %(tables)s,
+               (SELECT MAX(%(primary)s) AS `max`
+                FROM %(table)s
+                GROUP BY %(record_key)s) AS `versions`
+          WHERE %(table)s.%(primary)s = `versions`.`max`
+            AND (%(conditions)s)""" % {
+          'primary': connection.EscapeIdentifier(cls._PRIMARY_KEY),
+          'record_key': connection.EscapeIdentifier(cls.RecordKey()),
+          'fields': cursor._StringFields(fields, field_escape),
+          'table': connection.EscapeField(cls.TableName()),
+          'tables': cursor._StringTable(tables, field_escape),
+          'conditions': cursor._StringConditions(conditions, field_escape)}
+      records = cursor.ExecuteSelect(
+          query, cursor._StringOrder(order, field_escape),
+          cursor._StringLimit(limit, offset or 0), yield_unlimited_total_first)
+    if yield_unlimited_total_first:
       yield records.affected
     # turn sqltalk rows into model
     records = [cls(connection, record) for record in list(records)]
@@ -1498,11 +1571,12 @@ class VersionedRecord(Record):
     """
     if isinstance(conditions, (list, tuple)):
       conditions = ' AND '.join(conditions)
-    safe_id = connection.EscapeValues(identifier)
+    safe_id = connection.EscapeLiteral(identifier)
     with connection as cursor:
       records = cursor.Select(table=cls.TableName(),
-                              conditions='`%s` = %s AND %s' % (
-                                  cls.RecordKey(), safe_id, conditions))
+                              conditions='%s = %s AND (%s)' % (
+                                  connection.EscapeIdentifier(cls.RecordKey()), safe_id,
+                                  conditions or '1'))
     for record in records:
       yield cls(connection, record)
 
@@ -1570,60 +1644,110 @@ class VersionedRecord(Record):
 
 
 class MongoRecord(BaseRecord):
-  """Abstraction of MongoDB collection records."""
+  """Abstraction of MongoDB collection records (acknowledged CRUD)."""
   _PRIMARY_KEY = '_id'
   _CONNECTOR = 'mongo'
 
   @classmethod
   def Collection(cls, connection):
-    """Returns the collection that the MongoRecord resides in."""
-    return getattr(connection, cls.TableName())
+    """Use the database API rather than colliding with database attributes."""
+    return connection.get_collection(cls.TableName())
+
+  @classmethod
+  def _PrimaryFilter(cls, value):
+    if value is None:
+      raise ValueError('MongoDB primary key cannot be None')
+    # Explicit $eq means a supplied mapping cannot become a query operator.
+    return {cls._PRIMARY_KEY: {'$eq': value}}
+
+  @classmethod
+  def _PrimaryFilters(cls, value):
+    """Try exact native identity first, then an ObjectId URL representation."""
+    yield cls._PrimaryFilter(value)
+    if cls._PRIMARY_KEY == '_id':
+      from bson.objectid import ObjectId
+      if isinstance(value, (str, bytes)) and ObjectId.is_valid(value):
+        yield cls._PrimaryFilter(ObjectId(value))
+
+  @staticmethod
+  def _RequireAcknowledged(collection):
+    if not collection.write_concern.acknowledged:
+      raise DatabaseError('MongoRecord requires acknowledged writes')
 
   @classmethod
   def Create(cls, connection, record):
     record = cls(connection, record, run_init_hook=False)
-    # Accessing protected members of a foreign class.
-    # pylint: disable=W0212
-    record._PreCreate(None)
-    record._StoreRecord()
+    if record._PreCreate(None) is False:
+      return False
+    record._StoreRecord(create=True)
     record._PostCreate(None)
-    # pylint: enable=W0212
     return record
 
   @classmethod
   def DeletePrimary(cls, connection, pkey_value):
     collection = cls.Collection(connection)
-    collection.remove({cls._PRIMARY_KEY: pkey_value})
+    cls._RequireAcknowledged(collection)
+    for selector in cls._PrimaryFilters(pkey_value):
+      if collection.delete_one(selector).deleted_count:
+        break
 
   @classmethod
   def FromPrimary(cls, connection, pkey_value):
-    from bson.objectid import ObjectId
-
-    if not isinstance(pkey_value, ObjectId):
-      pkey_value = ObjectId(pkey_value)
     collection = cls.Collection(connection)
-    record = collection.find({cls._PRIMARY_KEY: pkey_value})
-    if not record:
-      raise NotExistError('There is no %r for primary key %r' % (
-          cls.__name__, pkey_value))
-    return cls(connection, record[0])
+    for selector in cls._PrimaryFilters(pkey_value):
+      record = collection.find_one(selector)
+      if record is not None:
+        return cls(connection, record)
+    raise NotExistError('There is no %r for primary key %r' %
+                        (cls.__name__, pkey_value))
 
   @classmethod
   def List(cls, connection, conditions=None):
-    for record in cls.Collection(connection).find(conditions or {}):
-      yield cls(connection, record)
+    records = cls.Collection(connection).find({} if conditions is None else conditions)
+    try:
+      for record in records:
+        yield cls(connection, record)
+    finally:
+      records.close()
 
   def Save(self):
-    changes = self._Changes()
-    if changes:
-      self._PreSave(None)
+    if self._PreSave(None) is False:
+      return False
+    # Compare complete documents, including deliberately removed fields.
+    if self._DataRecord() != self._record:
       self._StoreRecord()
-      self._PostSave(None)
-      self._record.update(changes)
+    self._PostSave(None)
     return self
 
-  def _StoreRecord(self):
-    self.key = self.Collection(self.connection).save(self._DataRecord())
+  def _StoreRecord(self, create=False):
+    collection = self.Collection(self.connection)
+    self._RequireAcknowledged(collection)
+    values = self._DataRecord()
+    if self._PRIMARY_KEY != '_id' and values.get(self._PRIMARY_KEY) is None:
+      raise ValueError('Missing MongoDB primary key: %s' % self._PRIMARY_KEY)
+    if create:
+      if '_id' in values:
+        if values['_id'] is None:
+          # Match PyMongo's generated-id behavior for a missing ID.
+          del values['_id']
+      result = collection.insert_one(values)
+      self['_id'] = result.inserted_id
+    else:
+      # Physical identity is immutable. Use the original stored identity,
+      # never the possibly edited current primary key.
+      if '_id' in self._record:
+        original_id = self._record['_id']
+        if '_id' not in values or original_id != values['_id']:
+          raise ValueError('MongoDB _id cannot be changed or removed')
+        selector = {'_id': {'$eq': original_id}}
+      else:
+        if self._PRIMARY_KEY not in self._record or self._PRIMARY_KEY == '_id':
+          raise ValueError('Cannot save a MongoRecord without its original key')
+        selector = self._PrimaryFilter(self._record[self._PRIMARY_KEY])
+      result = collection.replace_one(selector, values, upsert=False)
+      if not result.matched_count:
+        raise NotExistError('The MongoDB record no longer exists')
+    self._record = copy.deepcopy(self._DataRecord())
 
 
 def RecordTableNames():
@@ -1670,9 +1794,10 @@ class CachedPage(object):
         from
           %s
         where
-          TIME_TO_SEC(TIMEDIFF(UTC_TIMESTAMP(), created)) > %d
+          %s > %d
           """ % (
-          cls.TableName(),
+          connection.EscapeField(cls.TableName()),
+          cursor.AgeSeconds('created'),
           (cls.MAXAGE if maxage is None else maxage)
         ))
 
@@ -1682,25 +1807,27 @@ class CachedPage(object):
     with connection as cursor:
       cache = cursor.Execute("""select
           data,
-          TIME_TO_SEC(TIMEDIFF(UTC_TIMESTAMP(), created)) as age,
+          %s as age,
           creating
         from
           %s
         where
-          TIME_TO_SEC(TIMEDIFF(UTC_TIMESTAMP(), created)) < %d AND
+          %s < %d AND
           name = %s AND
           modulename = %s AND
           args = %s AND
           kwargs = %s
-          order by created desc
+          order by age asc, created desc
           limit 1
           """ % (
-        cls.TableName(),
+        cursor.AgeSeconds('created'),
+        connection.EscapeField(cls.TableName()),
+        cursor.AgeSeconds('created'),
         (cls.MAXAGE if maxage is None else maxage),
-        connection.EscapeValues(name),
-        connection.EscapeValues(modulename),
-        connection.EscapeValues(args),
-        connection.EscapeValues(kwargs)))
+        connection.EscapeLiteral(name),
+        connection.EscapeLiteral(modulename),
+        connection.EscapeLiteral(args),
+        connection.EscapeLiteral(kwargs)))
 
     if cache:
       if cache[0]['creating'] is not None:

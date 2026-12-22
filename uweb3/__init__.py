@@ -198,71 +198,83 @@ class uWeb:
     method = '_NotFound'
     args = None
     rollback = False
+    pagemaker_instance = None
     try:
-      method, args, hostargs, page_maker = self.router(req.path,
-                                            req.env['REQUEST_METHOD'],
-                                            req.env['host'])
-    except NoRouteError:
-      # When we catch this error this means there is no method for the route in the currently selected pagemaker.
-      # If this happens we default to the initial pagemaker because we don't know what the target pagemaker should be.
-      # Then we set an internalservererror and move on
-      page_maker = self.initial_pagemaker
-    try:
-      # instantiate the pagemaker for this request
-      pagemaker_instance = page_maker(req,
-                            config=self.config,
-                            executing_path=self.executing_path)
-      # specifically call _PreRequest as promised in documentation
-      if hasattr(pagemaker_instance, '_PreRequest'):
         try:
-          # we handle the preRequest seperately because otherwise we cannot show debugging info
-          pagemaker_instance = pagemaker_instance._PreRequest() or pagemaker_instance
+          method, args, hostargs, page_maker = self.router(req.path,
+                                                req.env['REQUEST_METHOD'],
+                                                req.env['host'])
+        except request.InvalidPathError:
+          body = b'Invalid UTF-8 request path'
+          start_response('400 Bad Request', [
+              ('Content-Type', 'text/plain; charset=utf-8'),
+              ('Content-Length', str(len(body)))])
+          yield body
+          return
+        except NoRouteError:
+          # When we catch this error this means there is no method for the route in the currently selected pagemaker.
+          # If this happens we default to the initial pagemaker because we don't know what the target pagemaker should be.
+          # Then we set an internalservererror and move on
+          page_maker = self.initial_pagemaker
+        try:
+          # instantiate the pagemaker for this request
+          pagemaker_instance = page_maker(req,
+                                config=self.config,
+                                executing_path=self.executing_path)
+          # specifically call _PreRequest as promised in documentation
+          if hasattr(pagemaker_instance, '_PreRequest'):
+            try:
+              # we handle the preRequest seperately because otherwise we cannot show debugging info
+              pagemaker_instance = pagemaker_instance._PreRequest() or pagemaker_instance
+            except Exception:
+              # lets use the intended pagemaker, but skip prerequest as it crashes, this enabled rich debugging info if enabled.
+              response = pagemaker_instance.InternalServerError(*sys.exc_info())
+          if not response:
+            response = self.get_response(req, pagemaker_instance, method, args)
         except Exception:
-          # lets use the intended pagemaker, but skip prerequest as it crashes, this enabled rich debugging info if enabled.
+          # something broke in our pagemaker_instance, lets fall back to the most basic pagemaker for error output
+          if hasattr(pagemaker_instance, '_ConnectionRollback'):
+            try:
+              pagemaker_instance._ConnectionRollback()
+            except:
+              pass
+          if pagemaker_instance is not None:
+            pagemaker_instance._EndParserRequest()
+          pagemaker_instance = PageMaker(req,
+                                config=self.config,
+                                executing_path=self.executing_path)
           response = pagemaker_instance.InternalServerError(*sys.exc_info())
-      if not response:
-        response = self.get_response(req, pagemaker_instance, method, args)
-    except Exception:
-      # something broke in our pagemaker_instance, lets fall back to the most basic pagemaker for error output
-      if hasattr(pagemaker_instance, '_ConnectionRollback'):
-        try:
-          pagemaker_instance._ConnectionRollback()
-        except:
-          pass
-      pagemaker_instance = PageMaker(req,
-                            config=self.config,
-                            executing_path=self.executing_path)
-      response = pagemaker_instance.InternalServerError(*sys.exc_info())
 
-    static = (method == 'Static')
+        static = (method == 'Static')
+        if not static:
+          if not isinstance(response, Response):
+            req.response.text = response
+            response = req.response
 
-    if not static:
-      if not isinstance(response, Response):
-        req.response.text = response
-        response = req.response
+        if req.noparse:
+          response.content_type = 'application/json'
 
-      if req.noparse:
-        response.content_type = 'application/json'
+          if not isinstance(response.text, Basesafestring) and not isinstance(response.text, bytes):
+            # make sure we always output Safe Strings for our known content-types
+            clean_content_type = response.clean_content_type()
+            encoder = self.encoders.get(clean_content_type, self.encoders['application/xml'] if clean_content_type.endswith('xml') else self.encoders['default']
+            response.text = encoder(response.text)
 
-      if not isinstance(response.text, Basesafestring):
-        # make sure we always output Safe Strings for our known content-types
-        clean_content_type = response.clean_content_type()
-        encoder = self.encoders.get(clean_content_type, self.encoders['application/xml'] if str(clean_content_type).endswith('xml') else self.encoders['default'])
-        response.text = encoder(response.text)
+        # CSP might be unneeded for some static content,
+        # https://github.com/w3c/webappsec/issues/520
+        if hasattr(pagemaker_instance, '_CSPheaders'):
+          pagemaker_instance._CSPheaders()
 
-    # CSP might be unneeded for some static content,
-    # https://github.com/w3c/webappsec/issues/520
-    if hasattr(pagemaker_instance, '_CSPheaders'):
-      pagemaker_instance._CSPheaders()
+        # provide users with a PostRequest method to overide too
+        if not static and hasattr(pagemaker_instance, 'PostRequest'):
+          response = pagemaker_instance.PostRequest(response) or response
 
-    # provide users with a PostRequest method to overide too
-    if not static and hasattr(pagemaker_instance, 'PostRequest'):
-      response = pagemaker_instance.PostRequest(response) or response
-    pagemaker_instance.CloseRequestConnections()
-
-    # we should at least send out something to make sure we are wsgi compliant.
-    if not response.text:
-      response.text = ''
+        # we should at least send out something to make sure we are wsgi compliant.
+        if not response.text:
+          response.text = ''
+    finally:
+      if pagemaker_instance is not None:
+        pagemaker_instance.CloseRequestConnections()
 
     self._logrequest(req, response)
     start_response(response.status, response.headerlist)

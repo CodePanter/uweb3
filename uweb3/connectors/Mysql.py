@@ -1,12 +1,14 @@
 #!/usr/bin/python3
 """This file contains the connector for Mysql."""
-__author__ = 'Jan Klopper (janunderdark.nl)'
+__author__ = 'Jan Klopper (jan@underdark.nl)'
 __version__ = 0.1
 
 from . import Connector
 
 class Mysql(Connector):
   """Adds MySQL support to connection manager object."""
+
+  PERSISTENT = True
 
   def __init__(self, config, options, request, debug=False):
     """Returns a MySQL database connection."""
@@ -18,21 +20,19 @@ class Mysql(Connector):
     try:
       from ..libs.sqltalk import mysql
       try:
-        self.options = options[self.Name()]
+        self.options = dict(options[self.Name()])
       except KeyError:
         pass
-      # SSL support for mysql
-      ssl = self.SSLConfig()
       self.connection = mysql.Connect(
         host=self.options.get('host', 'localhost'),
         user=self.options.get('user'),
         passwd=self.options.get('password'),
         db=self.options.get('database'),
-        charset=self.options.get('charset', 'utf8'),
-        ssl=ssl,
+        charset=self.options.get('charset', 'utf8mb4'),
+        ssl=self.SSLConfig(),
         debug=self.debug)
     except Exception as e:
-      raise ConnectionError('Connection to "%s" of type "%s" resulted in: %r' % (self.Name(), type(self), e))
+      raise ConnectionError('Connection to "%s" of type "%s" resulted in: %r' % (self.Name(), type(self), e)) from e
 
   def SSLConfig(self):
     ssl = None
@@ -51,14 +51,13 @@ class Mysql(Connector):
 
   def Rollback(self):
     if self.debug:
-      print('Rolling back uncommited transaction on Mysql connector')
-
-    with self.connection as cursor:
-      return cursor.Execute("ROLLBACK")
+      print('Rolling back transaction on Mysql connector')
+    return self.connection.rollback()
 
   def Disconnect(self):
     """Closes the MySQL connection."""
     if self.debug:
       print('%s closed connection to: %r' % (self.Name(), self.options.get('database')))
-    self.connection.close()
-    del(self.connection)
+    connection = self.__dict__.pop('connection', None)
+    if connection is not None:
+      connection.close()

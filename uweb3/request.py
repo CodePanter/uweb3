@@ -19,6 +19,25 @@ from . import response
 MAX_COOKIE_LENGTH = 4096
 MAX_REQUEST_BODY_SIZE = 20000000 #20MB
 
+class InvalidPathError(ValueError):
+  """The WSGI request path is not a valid UTF-8 URL path."""
+
+
+def DecodeWSGIPath(path):
+  """Recover UTF-8 text from WSGI's Latin-1 representation of path bytes.
+
+  PATH_INFO has already been percent-decoded by the WSGI server.
+  Never unquote it again, including when it contains literal percent signs.
+  """
+  try:
+    decoded = path.encode('latin-1').decode('utf-8')
+  except UnicodeError as error:
+    raise InvalidPathError('Invalid UTF-8 request path') from error
+  if any(ord(char) < 32 or ord(char) == 127 for char in decoded):
+    raise InvalidPathError('Control character in request path')
+  return decoded
+
+
 class CookieTooBigError(Exception):
   """Error class for cookie when size is bigger than 4096 bytes"""
 
@@ -148,7 +167,7 @@ class Request:
 
   @property
   def path(self):
-    return self.env['PATH_INFO']
+    return DecodeWSGIPath(self.env.get('PATH_INFO', ''))
 
   @property
   def response(self):

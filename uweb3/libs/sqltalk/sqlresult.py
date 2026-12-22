@@ -16,6 +16,7 @@ __version__ = '1.4'
 
 # Standard modules
 import operator
+from collections.abc import Mapping
 
 GET_FIELD_NAME = operator.itemgetter(0)
 
@@ -68,7 +69,8 @@ class ResultRow(object):
     A ResultRow can only be equal to another ResultRow, and then only if both
     fieldnames and fieldvalues are the same (data and order).
     """
-    return isinstance(other, type(self)) and self.items() == other.items()
+    return (isinstance(other, type(self)) and
+            self._fields == other._fields and self._values == other._values)
 
   def __getitem__(self, key):
     try:
@@ -125,7 +127,7 @@ class ResultRow(object):
     return self._values[:]
 
   def items(self):
-    return zip(self._fields, self._values)
+    return list(zip(self._fields, self._values))
 
   # ############################################################################
   # Methods to keep the dictionary neat and ordered
@@ -171,9 +173,9 @@ class ResultRow(object):
 class ResultSet(object):
   """SQL Result set - stores the query, the returned result, and other info.
 
-  ResultSet is created from immutable objects. Once defined, none of its
-  attributes can be altered or overwritten. The exception to this is the private
-  member _fieldnames which has to be a list for fieldname lookup purposes.
+  ResultSet retains the result rows and column metadata, including for empty
+  SELECTs. Rows and selected metadata can be changed through the legacy
+  PopField/PopRow methods. The raw attribute is the original driver result.
 
   Members:
     @ affected - int
@@ -188,7 +190,7 @@ class ResultSet(object):
       The executed query that gave this result set.
     @ result:   tuple
       SQL Result set for the last executed query.
-    @ _fieldnames - list
+    @ _fields - list
       Names of the fields in the result, used for reverse-indexing.
     % fieldnames - tuple (read-only)
       Names of the fields in the result.
@@ -218,13 +220,16 @@ class ResultSet(object):
     self.query = query
     self.warnings = []
 
-    if result:
-      self.fields = fields
-      self.raw = result
-      self.result = [row_class(fields, row.values()) for row in result]
-    else:
-      self.fields = ()
-      self.result = []
+    self._fields = list(fields or ())
+    self.raw = result if result is not None else []
+    self.result = []
+    for row in self.raw:
+      values = (row[field] for field in self._fields) if isinstance(row, Mapping) else row
+      self.result.append(row_class(self._fields, values))
+
+  @property
+  def fields(self):
+    return tuple(self._fields)
 
   def __eq__(self, other):
     """Checks equality of the ResultSet to another ResultSet or object.
@@ -276,7 +281,7 @@ class ResultSet(object):
     """Returns an integer equal to the number of rows contained."""
     return len(self.result)
 
-  def __nonzero__(self):
+  def __bool__(self):
     """Boolean truthness of the ResultSet. True if it has 1+ ResultRow"""
     return bool(self.result)
 
@@ -303,14 +308,18 @@ class ResultSet(object):
     except ValueError:
       raise FieldError('Bad fieldnames in filter request.')
     for row in self:
-      yield ResultRow(zip(fields, tuple(row[index] for index in indices)))
+      yield ResultRow(fields, (row[index] for index in indices))
 
   def PopField(self, field):
     try:
-      self._fields.remove(field)
+      index = self._fields.index(field)
     except ValueError:
       raise FieldError('Fieldname %r does not occur in the ResultSet.' % field)
-    return [row.pop(field) for row in self]
+    del self._fields[index]
+    values = [row[index] for row in self]
+    for row in self:
+      del row[index]
+    return values
 
   def PopRow(self, row_index):
     return self.result.pop(row_index)
