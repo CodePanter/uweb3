@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/python3
 """uWeb TemplateParser
 
 Classes:
@@ -11,15 +11,21 @@ Error classes:
 """
 __author__ = ('Elmer de Looff <elmer@underdark.nl>',
               'Jan Klopper <jan@underdark.nl>')
-__version__ = '1.6'
+__version__ = '1.8'
 
 # Standard modules
 import os
 import re
 import urllib.parse as urlparse
-from .ext_lib.underdark.libs.safestring import *
+from .libs.safestring import *
+from .libs.paths import BasePath, PathOutsideBase
 import hashlib
-import itertools
+import ast
+import math
+import sys
+import inspect
+import threading
+from contextlib import contextmanager
 
 class Error(Exception):
   """Superclass used for inheritance and external exception handling."""
@@ -30,7 +36,11 @@ class TemplateKeyError(Error):
 
 
 class TemplateNameError(Error):
-  """The referenced tag or function does not exist."""
+  """The referenced tag does not exist."""
+
+
+class TemplateFunctionError(Error):
+  """The referenced function does not exist."""
 
 
 class TemplateValueError(Error, ValueError):
@@ -49,7 +59,11 @@ class TemplateReadError(Error, IOError):
   """Template file could not be read or found."""
 
 
-class LazyTagValueRetrieval(object):
+class TemplateEvaluationError(Error):
+  """Template condition was not within allowed set of operators."""
+
+
+class LazyTagValueRetrieval:
   """Provides a means for lazy tag value retrieval.
 
   This is necessary for instance for TemplateConditional.Expression, where
@@ -99,6 +113,89 @@ class LazyTagValueRetrieval(object):
     """Returns a list with the values of the LazyTagValueRetrieval dict."""
     return list(self.itervalues())
 
+AST_CONSTANTS = (
+    (ast.Constant,)
+    if sys.version_info >= (3, 8)
+    else (ast.Num, ast.Str, ast.NameConstant)
+)
+
+ALLOWED_CONSTANT_TYPES = (int, float, complex, str, bool, type(None))
+
+EVALWHITELIST = {
+    "functions": {
+        "abs": abs,
+        "complex": complex,
+        "min": min,
+        "max": max,
+        "pow": pow,
+        "round": round,
+        "len": len,
+        "type": type,
+        "isinstance": isinstance,
+        "list": list,
+        "int": int,
+        "float": float,
+        "str": str,
+        "bool": bool,
+        "tuple": tuple,
+        "dict": dict,
+        **{
+            key: value
+            for key, value in vars(math).items()
+            if not key.startswith("__")
+        },
+    },
+    "operators": (
+        ast.Module, ast.Expr, ast.Load, ast.Expression,
+        ast.Add, ast.And, ast.Sub, ast.UnaryOp,
+        ast.BinOp, ast.Mult, ast.Gt, ast.GtE,
+        ast.Div, ast.Pow, ast.BitOr, ast.BitAnd,
+        ast.BitXor, ast.Lt, ast.LtE, ast.USub,
+        ast.UAdd, ast.FloorDiv, ast.Mod, ast.In,
+        ast.LShift, ast.RShift, ast.Invert, ast.Call,
+        ast.Name, ast.Compare, ast.Eq, ast.NotEq, ast.Is, ast.IsNot, ast.NotIn,
+        ast.Not, ast.Or, ast.BoolOp, ast.keyword,
+        *AST_CONSTANTS,
+    ),
+}
+
+
+# Render state is deliberately not attached to cached templates or JIT tags.
+# The framework renders synchronously. A thread-local stack also isolates
+# direct Template use in independent threads; Parser request state itself
+# is not intended for concurrent requests.
+_render_local = threading.local()
+
+
+class _RenderState:
+  def __init__(self, parser):
+    self.parser = parser
+    self.functions = parser.tag_functions if parser is not None else TAG_FUNCTIONS
+    self.jit_results = {}
+
+
+@contextmanager
+def _RenderScope(parser, fresh=False):
+  """Share state with inline templates, but isolate explicit new renders."""
+  previous = getattr(_render_local, 'state', None)
+  if not fresh and previous is not None and previous.parser is parser:
+    yield previous
+    return
+  state = _RenderState(parser)
+  _render_local.state = state
+  try:
+    yield state
+  finally:
+    state.jit_results.clear()
+    if previous is None:
+      del _render_local.state
+    else:
+      _render_local.state = previous
+
+
+def _TagFunctions():
+  state = getattr(_render_local, 'state', None)
+  return state.functions if state is not None else TAG_FUNCTIONS
 
 class Parser(dict):
   """A template parser that loads and caches templates and parses them by name.
@@ -118,11 +215,12 @@ class Parser(dict):
   way as the `Parse` method, but the first argument here is a raw template
   string instead.
 
-  Beyond parsing, the parser grants easy access to the TAG_FUNCTIONS dictionary,
-  providing the `RegisterFunction` method to add or replace functions in this
-  module constant.
+  Each parser owns its registered tag functions, persistent tags, template
+  cache and evaluation policy. Request tags and output mode are reset between
+  serial requests; JIT outputs live only for a single render.
   """
-  def __init__(self, path='.', templates=(), noparse=False):
+  def __init__(self, path=None, templates=(), dictoutput=False,
+               templateEncoding='utf-8', *, noparse=None):
     """Initializes a Parser instance.
 
     This sets up the template directory and preloads any templates given.
@@ -132,15 +230,32 @@ class Parser(dict):
         Search path for loading templates using AddTemplate().
       % templates: iter of str ~~ None
         Names of templates to preload.
-      % noparse: Bool ~~ False
-        Skip parsing the templates to output, instead return their
-        structure and replaced values
+      % dictoutput: Bool ~~ False
+        Return template details and evaluated replacement values instead of
+        composing HTML. noparse is a backward-compatible alias.
+      % templateEncoding: str ~~ utf-8
+        Encoding of the template, used when reading the file.
     """
-    super(Parser, self).__init__()
+    super().__init__()
     self.template_dir = path
-    self.noparse = noparse
+    self.template_base = BasePath(path) if path is not None else None
+    self.dictoutput = bool(dictoutput if noparse is None else noparse)
+    self.tags = {}
+    self.requesttags = {}
+    self.tag_functions = dict(TAG_FUNCTIONS)
+    self.astvisitor = AstVisitor(EVALWHITELIST)
+    self.templateEncoding = templateEncoding
     for template in templates:
       self.AddTemplate(template)
+
+  @property
+  def noparse(self):
+    """Compatibility alias for the request's dictionary output mode."""
+    return self.dictoutput
+
+  @noparse.setter
+  def noparse(self, value):
+    self.dictoutput = bool(value)
 
   def __getitem__(self, template):
     """Retrieves a stored template by name.
@@ -161,7 +276,7 @@ class Parser(dict):
     """
     if template not in self:
       self.AddTemplate(template)
-    return super(Parser, self).__getitem__(template)
+    return super().__getitem__(template)
 
   def AddTemplate(self, location, name=None):
     """Reads the given `template` filename and adds it to the cache.
@@ -181,10 +296,14 @@ class Parser(dict):
       TemplateReadError: When the template file cannot be read
     """
     try:
-      template_path = os.path.join(self.template_dir, location)
-      self[name or location] = FileTemplate(template_path, parser=self)
-    except IOError:
-      raise TemplateReadError('Could not load template %r' % template_path)
+      if self.template_base is not None:
+        template_path = self.template_base.resolve(location)
+      else:
+        template_path = location
+      self[name or location] = FileTemplate(template_path, parser=self, encoding=None,
+          base=self.template_base, resource=location)
+    except (OSError, PathOutsideBase) as error:
+      raise TemplateReadError('Could not load template %r' % location) from error
 
   def Parse(self, template, **replacements):
     """Returns the referenced template with its tags replaced by **replacements.
@@ -199,9 +318,14 @@ class Parser(dict):
         Dictionary of replacement objects. Tags are looked up in here.
 
     Returns:
-      str: The template with relevant tags replaced by the replacement dict.
+      HTMLsafestring or dict: Rendered HTML or evaluated template description.
     """
-    return self[template].Parse(**replacements)
+    output = {}
+    output.update(self.tags)
+    output.update(self.requesttags)
+    output.update(replacements)
+    with _RenderScope(self, fresh=True):
+      return self[template].Parse(**output)
 
   def ParseString(self, template, **replacements):
     """Returns the given `template` with its tags replaced by **replacements.
@@ -213,14 +337,17 @@ class Parser(dict):
       @ replacements: dict
         Dictionary of replacement objects. Tags are looked up in here.
 
-
     Returns:
-      str: template with replaced tags.
+      HTMLsafestring or dict: Rendered HTML or evaluated template description.
     """
-    return Template(template, parser=self).Parse(**replacements)
+    output = {}
+    output.update(self.tags)
+    output.update(self.requesttags)
+    output.update(replacements)
+    with _RenderScope(self, fresh=True):
+      return Template(template, parser=self).Parse(**output)
 
-  @staticmethod
-  def RegisterFunction(name, function):
+  def RegisterFunction(self, name, function):
     """Registers a templating `function`, allowing use in templates by `name`.
 
     Arguments:
@@ -229,7 +356,107 @@ class Parser(dict):
       @ function: function
         The function that should be used. Ideally this returns a string.
     """
+    self.tag_functions[name] = function
+
+  @staticmethod
+  def RegisterDefaultFunction(name, function):
+    """Set a default for future parsers and standalone templates/tags."""
     TAG_FUNCTIONS[name] = function
+
+  def RegisterTag(self, tag, value, persistent=False):
+    """Registers a `value`, allowing use in templates by `tag`.
+
+    Arguments:
+      @ tag: str
+        The name of the tag
+      @ value: str, or function
+        Value or function to be executed when replacing this tag
+      @ persistent: bool
+        will this tag be present for multiple requests?
+    """
+    storage = self.tags if persistent else self.requesttags
+    if ':' not in tag:
+      storage[tag] = value
+      return
+    tag = TemplateTag.FromString('[%s]' % tag)
+    # if we are dealing with a tag consisting of multiple path parts, lets reconstruct the path
+    obj = storage
+    prevnode = tag.name
+    d = storage
+    for node in tag.indices:
+      try:
+        node = int(node)
+        subtype = SparseList()
+      except ValueError:
+        subtype = {}
+
+      # add the new sublist to the path if not existant
+      if prevnode not in obj:
+        obj[prevnode] = subtype
+
+      obj = obj[prevnode]
+      prevnode = node
+    obj[node] = value
+
+  @classmethod
+  def JITTag(cls, function):
+    """Creates a JITTag instance of the given function
+
+    Arguments:
+      % function: reference
+        Reference to the function
+    """
+    return JITTag(function)
+
+  def ClearRequestTags(self):
+    """Resets the non persistent tags to None, is to be called after each
+    completed request"""
+    self.requesttags = {}
+
+  def BeginRequest(self, dictoutput=False, *, noparse=None):
+    """Prepare a reused parser for a new serial request."""
+    self.ClearRequestTags()
+    self.dictoutput = bool(dictoutput if noparse is None else noparse)
+
+  def EndRequest(self):
+    """Discard request state, retaining templates and application policy."""
+    self.ClearRequestTags()
+    self.dictoutput = False
+
+  def SetTemplateEncoding(self, templateEncoding='utf-8'):
+    """Allows the user to set the templateEncoding for this parser instance's
+    templates. Any template reads, and reloads will be attempted with this
+    encoding.
+
+    Arguments:
+      % templateEncoding: str ~~ utf-8
+        Encoding of the template, used when reading the file.
+    """
+    self.templateEncoding = templateEncoding
+
+  def SetEvalWhitelist(self, evalwhitelist=None, append=False):
+    """Allows the user to set the Eval Whitelist which limits the python
+    operations allowed within this templateParsers Context. These are usually
+    triggered by If/Elif conditions and the like.
+
+    Arguments:
+      % evalwhitelist: Dict ~~ None
+        The new Dict of whitelisted eval AST items.
+      % append: bool ~~ False
+        When true, add the new items to the current list, else overwrite.
+    """
+    if evalwhitelist is None:
+      evalwhitelist = EVALWHITELIST
+    if append:
+      current = self.astvisitor.whitelists
+      evalwhitelist = {
+          'functions': dict(current['functions'], **evalwhitelist.get('functions', {})),
+          'operators': tuple(dict.fromkeys(
+              tuple(current['operators']) + tuple(evalwhitelist.get('operators', ())))),
+      }
+    # Keep the visitor identity: cached conditionals refer to it.
+    self.astvisitor.whitelists = AstVisitor(evalwhitelist).whitelists
+
 
   TemplateReadError = TemplateReadError
 
@@ -238,16 +465,16 @@ class Template(list):
   """Contained for template parts, allowing for rich content construction."""
   FUNCTION = re.compile(r'\{\{\s*(.*?)\s*\}\}')
   # For a full tag syntax explanation, refer to the TAG regex in TemplateTag.
-  TAG = re.compile("""
+  TAG = re.compile(r"""
       (\[\w+                      # Tag start and alphanum tagname
-        (?:(?::[\w-]+)+)?           # 0+ indices, alphanum with dashes
+        (?:(?::[\w\-\.]+)+)?           # 0+ indices, alphanum with dashes
         (?:(?:\|[\w-]+              # 0+ functions, alphanum with dashes
           (?:\([^()]*?\))?            # closure parentheses and arguments
         )+)?                        # end of function block
       \])                         # end of tag""",
       re.VERBOSE)
 
-  def __init__(self, raw_template, parser=None):
+  def __init__(self, raw_template, parser=None, dictoutput=False, *, noparse=None):
     """Initializes a Template from a string.
 
     Arguments:
@@ -256,11 +483,16 @@ class Template(list):
       % parser: Parser ~~ None
         An optional parser instance that is necessary to enable support for
         adding files to the current template. This is used by {{ inline }}.
+      % dictoutput: Bool ~~ False
+        Enable dictionary output for a standalone template.
     """
-    super(Template, self).__init__()
+    super().__init__()
     self.parser = parser
+    self.dictoutput = bool(dictoutput if noparse is None else noparse)
     self.scopes = [self]
+    self._source = ''
     self.AddString(raw_template)
+    self.name = None
 
   def __eq__(self, other):
     """Returns the equality to another Template.
@@ -293,11 +525,12 @@ class Template(list):
       TemplateReadError: The template file could not be read by the Parser.
       TypeError: There is no parser associated with the template.
     """
+    self.name = name
     if self.parser is None:
       raise TypeError('The template requires parser for adding template files.')
     return self._AddToOpenScope(self.parser[name])
 
-  def AddString(self, raw_template):
+  def AddString(self, raw_template, filename=None):
     """Extends the Template by adding a raw template string.
 
     The given template is parsed and added to the existing template.
@@ -315,35 +548,68 @@ class Template(list):
     if len(self.scopes) != scope_depth:
       scope_diff = len(self.scopes) - scope_depth
       if scope_diff < 0:
-        raise TemplateSyntaxError('Closed %d scopes too many' % abs(scope_diff))
-      raise TemplateSyntaxError('Template left %d open scopes.' % scope_diff)
+        raise TemplateSyntaxError('Closed %d scopes too many in "%s"' % (abs(scope_diff), filename or raw_template))
+      raise TemplateSyntaxError('TemplateString left %d open scopes in "%s"' % (scope_diff, filename or raw_template))
+    self._source += raw_template
 
   def Parse(self, returnRawTemplate=False, **kwds):
-    """Returns the parsed template as SafeString.
+    """Evaluate once, returning HTML or a JSON-serializable render description.
 
-    The template is parsed by parsing each of its members and combining that.
+    With returnRawTemplate=True return the source as an HTMLsafestring with
+    a content_hash for the evaluated result (legacy API).
     """
-    htmlsafe = HTMLsafestring(''.join(tag.Parse(**kwds) for tag in self))
-    htmlsafe.content_hash = hashlib.md5(htmlsafe.encode()).hexdigest()
-    if returnRawTemplate:
-      raw = HTMLsafestring(self)
-      raw.content_hash = htmlsafe.content_hash
-      return raw
+    with _RenderScope(self.parser):
+      return self._Render(returnRawTemplate, **kwds)
 
-    if self.parser and self.parser.noparse:
-      #Hash the page so that we can compare on the frontend if the html has changed
-      htmlsafe.page_hash = hashlib.md5(HTMLsafestring(self).encode()).hexdigest()
-      #Hashes the page and the content so we can know if we need to refresh the page on the frontend
-      htmlsafe.tags = {}
-      for tag in self:
-        if isinstance(tag, TemplateConditional):
-          for flattend_branch in list(itertools.chain(*tag.branches)):
-            for branch_tag in flattend_branch:
-              if isinstance(branch_tag, TemplateTag):
-                htmlsafe.tags[str(branch_tag)] = branch_tag.Parse(**kwds)
-        if isinstance(tag, TemplateTag):
-          htmlsafe.tags[str(tag)] = tag.Parse(**kwds)
-    return htmlsafe
+  def _Fragments(self, **kwds):
+    yield from _IterFragments(self, kwds)
+
+  def _Render(self, returnRawTemplate=False, **kwds):
+    dictoutput = ((self.parser is not None and self.parser.dictoutput)
+                  or self.dictoutput)
+    fragments = self._Fragments(**kwds)
+    if returnRawTemplate:
+      digest = hashlib.md5()
+      for _, value in fragments:
+        digest.update(value.encode('utf-8'))
+      result = HTMLsafestring(self._source)
+      result.content_hash = digest.hexdigest()
+      return result
+    if not dictoutput:
+      result = HTMLsafestring(''.join(value for _, value in fragments))
+      result.content_hash = hashlib.md5(result.encode('utf-8')).hexdigest()
+      return result
+
+    # Evaluate exactly the same selected branches and loop iterations as HTML.
+    # A flat dictionary suffices only when each tag spelling has one value.
+    tags = {}
+    conflicts = set()
+    parts = []
+    digest = hashlib.md5()
+    for tag, value in fragments:
+      digest.update(value.encode('utf-8'))
+      if tag is None:
+        parts.append(value)
+      else:
+        parts.append({'tag': tag, 'value': value})
+        if tag in tags and tags[tag] != value:
+          conflicts.add(tag)
+        tags[tag] = value
+    for tag in conflicts:
+      del tags[tag]
+
+    # Ordered fragments are authoritative for constructs and conflicting tags.
+    # Do not publish values from unselected branches or entire input objects.
+    needs_parts = bool(conflicts) or any(
+        not isinstance(part, (TemplateText, TemplateTag)) for part in self)
+    return self._DictionaryOutput(tags, parts if needs_parts else None,
+                                  digest.hexdigest())
+
+  def _DictionaryOutput(self, tags, parts, content_hash):
+    output = {'tags': tags, 'templatecontent': self._source}
+    if parts is not None:
+      output['parts'] = parts
+    return output
 
   @classmethod
   def TagSplit(cls, template):
@@ -365,12 +631,19 @@ class Template(list):
     Raises:
       TemplateSyntaxError: Unexpected / unknown command or otherwise bad syntax.
     """
-    nodes = nodes.split()
+    nodes = nodes.split(None, 1)
+    if not nodes:
+      raise TemplateSyntaxError('Empty template construct')
     function = nodes.pop(0)
-    try:
-      getattr(self, '_TemplateConstruct%s' % function.title())(*nodes)
-    except AttributeError:
-      raise TemplateSyntaxError('Unknown template function {{ %s }}' % function)
+    handler = getattr(self, '_TemplateConstruct%s' % function.title(), None)
+    if handler is None:
+      path = getattr(self, '_template_path', None)
+      raise TemplateSyntaxError('Unknown template function {{ %s }}%s' %
+        (function, ' in template "%s"' % path if path else ''))
+    if function.lower() in ("if", "elif", "ifpresent", "ifnotpresent"):
+      handler(*nodes)
+    else:
+      handler(*(nodes[0].split() if nodes else ()))
 
   def _ExtendText(self, node):
     """Processes a text node and adds its tags and texts to the Template."""
@@ -381,32 +654,41 @@ class Template(list):
   # Template syntax constructs
   #
 
-  def _TemplateConstructXsrf(self, value):
-    self.AddString('<input type="hidden" value="{}" name="xsrf" />'.format(value))
-
   def _TemplateConstructInline(self, name):
     """Processing for {{ inline }} template syntax."""
     self.AddFile(name)
 
   def _TemplateConstructFor(self, *nodes):
     """Processing for {{ for }} template syntax."""
+    if len(nodes) < 3 or nodes[-2] != "in":
+      raise TemplateSyntaxError("Expected {{ for alias in [tag] }}")
     self._StartScope(TemplateLoop(nodes[-1], nodes[:-2]))
 
   def _TemplateConstructEndfor(self):
     """Processing for {{ endfor }} template syntax."""
     self._CloseScope(TemplateLoop)
 
+  def _TemplateConstructComment(self, *nodes):
+    self._StartScope(TemplateComment(' '.join(nodes),
+        self.parser.astvisitor if self.parser else AstVisitor(EVALWHITELIST)))
+
+  def _TemplateConstructEndcomment(self):
+    self._CloseScope(TemplateComment)
+
   def _TemplateConstructIf(self, *nodes):
     """Processing for {{ if }} template syntax."""
-    self._StartScope(TemplateConditional(' '.join(nodes)))
+    self._StartScope(TemplateConditional(' '.join(nodes),
+        self.parser.astvisitor if self.parser is not None else AstVisitor(EVALWHITELIST)))
 
   def _TemplateConstructIfpresent(self, *nodes):
     """Processing for {{ ifpresent }} template syntax."""
-    self._StartScope(TemplateConditionalPresence(' '.join(nodes)))
+    self._StartScope(TemplateConditionalPresence(' '.join(nodes),
+        self.parser.astvisitor if self.parser is not None else AstVisitor(EVALWHITELIST)))
 
   def _TemplateConstructIfnotpresent(self, *nodes):
     """Processing for {{ ifnotpresent }} template syntax."""
-    self._StartScope(TemplateConditionalPresence(' '.join(nodes), checking_presence=True))
+    self._StartScope(TemplateConditionalNotPresence(' '.join(nodes),
+        self.parser.astvisitor if self.parser is not None else AstVisitor(EVALWHITELIST)))
 
   def _TemplateConstructElif(self, *nodes):
     """Processing for {{ elif }} template syntax."""
@@ -457,7 +739,8 @@ class Template(list):
 
 class FileTemplate(Template):
   """Template class that loads from file."""
-  def __init__(self, template_path, parser=None):
+  def __init__(self, template_path, parser=None, encoding='utf-8',
+               base=None, resource=None, dictoutput=False):
     """Initializes a FileTemplate based on a given template path.
 
     Arguments:
@@ -469,60 +752,93 @@ class FileTemplate(Template):
         adding files to the current template. This is used by {{ inline }}.
     """
     self._template_path = template_path
+    self._base = base
+    self._resource = resource
+    self.parser = parser
+    self.templateEncoding = encoding or (self.parser.templateEncoding if self.parser is not None else 'utf-8')
     try:
       self._file_name = os.path.abspath(template_path)
-      self._file_mtime = os.path.getmtime(self._file_name)
-      raw_template = open(self._file_name).read()
-      super(FileTemplate, self).__init__(raw_template, parser=parser)
-    except (IOError, OSError):
-      raise TemplateReadError('Cannot open: %r' % template_path)
+      with self._OpenSource() as templatefile:
+        info = os.fstat(templatefile.fileno())
+        self._file_mtime = info.st_mtime_ns
+        self._file_signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        raw_template = templatefile.read()
+      self._template_hash = HashContent(raw_template)
+      super().__init__(raw_template, parser=parser, dictoutput=dictoutput)
+    except (OSError, PathOutsideBase) as error:
+      raise TemplateReadError('Cannot open: %r %r' % (template_path, error))
 
-  def Parse(self, **kwds):
-    """Returns the parsed template as SafeString.
-
-    The template is parsed by parsing each of its members and combining that.
-    """
+  def _Fragments(self, **kwds):
     self.ReloadIfModified()
-    result = super(FileTemplate, self).Parse(**kwds)
-    if self.parser and self.parser.noparse:
-      return {'template': self._file_name.rsplit('/')[-1],
-              'replacements': result.tags,
-              'content_hash':result.content_hash,
-              'page_hash': result.page_hash
-              }
-    return result
+    try:
+      yield from super()._Fragments(**kwds)
+    except TemplateFunctionError as error:
+      raise TemplateFunctionError('%s in %s' % (error, self._template_path)) from error
+
+  def _DictionaryOutput(self, tags, parts, content_hash):
+    # Publish a resource name, not the canonical filesystem path. A direct
+    # absolute FileTemplate without a resource root has no downloadable name.
+    name = os.fspath(self._resource if self._base is not None else self._template_path)
+    if os.path.isabs(name):
+      output = {'templatecontent': self._source, 'replacements': tags}
+    else:
+      output = {'template': name, 'replacements': tags}
+    output.update(template_hash=self._template_hash,
+                  content_hash=content_hash,
+                  page_hash=hashlib.md5(str(self).encode('utf-8')).hexdigest())
+    if parts is not None:
+      output['parts'] = parts
+    return output
+
+  def _OpenSource(self):
+    """Open the configured template through its original resource boundary."""
+    if self._base is not None:
+      return self._base.open(self._resource, 'r', encoding=self.templateEncoding)
+    # Direct FileTemplate construction is a trusted developer API.
+    return open(self._file_name, encoding=self.templateEncoding)
 
   def ReloadIfModified(self):
-    """Reloads the template file if it was modified on disk.
-
-    If the template is not present, cannot be read, or there is another error
-    accessing the file, the operation is aborted and the old template is left
-    in place.
-
-    If the new template has a syntax error or other problem during loading,
-    that error *will* be raised.
-    """
+    """Reload atomically; retain last good template when missing/unreadable."""
     try:
-      mtime = os.path.getmtime(self._file_name)
-      if mtime > self._file_mtime:
-        template = open(self._file_name).read()
-        del self[:]
-        self.scopes = [self]
-        self.AddString(template)
-        self._file_mtime = mtime
-    except (IOError, OSError):
-      # File cannot be stat'd or read. No longer exists or we lack permissions.
-      # We shouldn't error in this case, but carry on with the template we have.
+      with self._OpenSource() as templatefile:
+        info = os.fstat(templatefile.fileno())
+        signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if signature == self._file_signature:
+          return
+        template = templatefile.read()
+      replacement = Template(template, parser=self.parser, dictoutput=self.dictoutput)
+      self[:] = replacement
+      self._source = replacement._source
+      self.scopes = [self]
+      self._file_mtime = info.st_mtime_ns
+      self._file_signature = signature
+      self._template_hash = HashContent(template)
+    except PathOutsideBase as error:
+      raise TemplateReadError('Template is outside its configured directory') from error
+    except OSError:
+      # Preserve the cached trusted content when a deployment removes it.
       pass
+
+
+class TemplateComment(object):
+  def __init__(self, expr, astvisitor):
+    self.default = []
+    self.astvisitor = astvisitor
+
+  def append(self, part):
+    self.default.append(part)
+
+  def Parse(self, **kwds):
+    return ''
 
 
 class TemplateConditional(object):
   """A template construct to control flow based on the value of a tag."""
-  def __init__(self, expr, checking_presence=True):
-    self.checking_presence = checking_presence
+  def __init__(self, expr, astvisitor):
     self.branches = []
     self.default = None
     self.NewBranch(expr)
+    self.astvisitor = astvisitor
 
   def __repr__(self):
     repr_branches = []
@@ -574,23 +890,26 @@ class TemplateConditional(object):
       raise TemplateSyntaxError('Only one {{ else }} clause is allowed.')
     self.default = []
 
-  @staticmethod
-  def Expression(expr, **kwds):
-    """Returns the eval()'ed result of a tag expression."""
+  def Expression(self, expr, **kwds):
+    """Returns the evaluated result of a tag expression."""
     nodes = []
     local_vars = LazyTagValueRetrieval(kwds)
     for num, node in enumerate(expr):
       if isinstance(node, TemplateTag):
+        if node.functions:
+          nodes.append(node.Parse(**kwds))
+          continue
         node_name = '__tmpl_var_%d' % num
         local_vars[node_name] = node
         nodes.append(node_name)
       else:
         nodes.append(node)
     try:
-      #XXX(Elmer): This uses eval, it's so much easier than lexing and parsing
-      return eval(''.join(nodes), None, local_vars)
+      return LimitedEval(''.join(nodes), self.astvisitor, local_vars)
     except NameError as error:
-      raise TemplateNameError(str(error).capitalize() + '. Try it as tagname?')
+      raise TemplateNameError(str(error).capitalize() + '. Try it as [tagname]?')
+    except SyntaxError as error:
+      raise TemplateSyntaxError('%s while evaluating: %s' % (str(error).capitalize(), ''.join(nodes)))
 
   def NewBranch(self, expr):
     """Begins a new branch based on the given expression."""
@@ -610,15 +929,15 @@ class TemplateConditional(object):
     is True, the `else` branch is parsed and returned (where available, if no
     `else` branch exists '' is returned.
     """
-    for expr, branch in self.branches:
-      if type(self) == TemplateConditionalPresence:
-        kwds['checking_presence'] = True
-      if self.Expression(expr, **kwds):
-        return ''.join(part.Parse(**kwds) for part in branch)
-    if self.default:
-      return ''.join(part.Parse(**kwds) for part in self.default)
-    return ''
+    return ''.join(value for _, value in self._Fragments(**kwds))
 
+  def _Fragments(self, **kwds):
+    for expr, branch in self.branches:
+      if self.Expression(expr, **kwds):
+        yield from _IterFragments(branch, kwds)
+        return
+    if self.default:
+      yield from _IterFragments(self.default, kwds)
 
 
 class TemplateConditionalPresence(TemplateConditional):
@@ -630,17 +949,28 @@ class TemplateConditionalPresence(TemplateConditional):
     try:
       for tag in tags:
         tag.GetValue(kwds)
-      if kwds.get('checking_presence'):
-        return True
-      return False
-    except (TemplateKeyError, TemplateNameError):
-      if kwds.get('checking_presence'):
-        return False
       return True
+    except (TemplateKeyError, TemplateNameError):
+      return False
 
   def NewBranch(self, tags):
     """Begins a new branch based on the given tags."""
-    self.branches.append((map(TemplateTag.FromString, tags.split()), []))
+    self.branches.append((list(map(TemplateTag.FromString, tags.split())), []))
+
+
+class TemplateConditionalNotPresence(TemplateConditionalPresence):
+  """A template construct to safely check for the presence of tags."""
+
+  @staticmethod
+  def Expression(tags, **kwds):
+    """Checks the presence of all tags named on the branch."""
+    try:
+      for tag in tags:
+        tag.GetValue(kwds)
+      return False
+    except (TemplateKeyError, TemplateNameError):
+      return True
+
 
 class TemplateLoop(list):
   """Template loops are used to repeat a portion of template multiple times.
@@ -658,15 +988,14 @@ class TemplateLoop(list):
       @ aliases: *str
         The alias(es) under which the loop variable should be made available.
     """
-    try:
-      tag = TemplateTag.FromString(tag)
-    except TemplateSyntaxError:
-      raise TemplateSyntaxError('Tag %r in {{ for }} loop is not valid' % tag)
-
-    super(TemplateLoop, self).__init__()
+    super().__init__()
     self.aliases = ''.join(aliases).split(',')
     self.aliascount = len(self.aliases)
-    self.tag = tag
+    try:
+      self.tag = TemplateTag.FromString(tag)
+    except TemplateSyntaxError:
+      self.tag = tag
+      raise TemplateSyntaxError('Tag %r in {{ for }} loop is not valid' % tag)
 
   def __repr__(self):
     return '%s(%s)' % (type(self).__name__, list(self))
@@ -682,7 +1011,9 @@ class TemplateLoop(list):
     iterable, all members of the TemplateLoop body will be parsed, with the
     item from the iterable added to the replacements dict as alias(es).
     """
-    output = []
+    return ''.join(value for _, value in self._Fragments(**kwds))
+
+  def _Fragments(self, **kwds):
     replacements = kwds.copy()
     for item in self.tag.Iterator(**kwds):
       if self.aliascount == 1:
@@ -696,8 +1027,17 @@ class TemplateLoop(list):
           raise TemplateValueError(
               'Cannot unpack %s into %d tags' % (type(item), self.aliascount))
         replacements.update(zip(self.aliases, item))
-      output.append(''.join(tag.Parse(**replacements) for tag in self))
-    return ''.join(output)
+      yield from _IterFragments(self, replacements)
+
+
+def _IterFragments(parts, replacements):
+  """Yield (tag spelling or None, final string) without composing HTML."""
+  for part in parts:
+    if isinstance(part, (Template, TemplateConditional, TemplateLoop)):
+      yield from part._Fragments(**replacements)
+    else:
+      yield (str(part) if isinstance(part, TemplateTag) else None,
+             str(part.Parse(**replacements)))
 
 
 class TemplateTag(object):
@@ -708,17 +1048,18 @@ class TemplateTag(object):
   """
   PFX_INDEX = ':'
   PFX_FUNCT = '|'
-  TAG = re.compile("""
+  TAG = re.compile(r"""
       \[                  # Tag starts with opening bracket
         (\w+)               # Capture tagname (1+ alphanum length)
-        ((?::[\w-]+)+)?     # Capture 0+ indices (1+ alphanum+dashes length)
+        ((?::[\w\-\.]+)+)?     # Capture 0+ indices (1+ alphanum+dashes length)
         ((?:\|[\w-]+        # Capture 0+ functions (1+ alphanum+dashes length)
           (?:\([^()]*?\))?    # Functions may be closures with arguments.
         )+)?                # // end of optional functions
       \]                  # // end of tag""",
       re.VERBOSE)
-  FUNC_FINDER = re.compile('\|([\w-]+(?:\([^()]*?\))?)')
-  FUNC_CLOSURE = re.compile('(\w+)\((.*)\)')
+  FUNC_FINDER = re.compile(r'\|([\w-]+(?:\([^()]*?\))?)')
+  FUNC_CLOSURE = re.compile(r'([\w-]+)\((.*)\)', re.DOTALL)
+  ALLOWPRIVATE = False # will we allow access to private members for object lookup
 
   def __init__(self, name, indices=(), functions=()):
     """Initializes a TemplateTag instant.
@@ -732,9 +1073,8 @@ class TemplateTag(object):
         Names of template functions that should be applied to the value.
     """
     self.name = name
-    self.indices = indices
+    self.indices = tuple(indices)
     self.functions = functions
-
 
   def __repr__(self):
     return '%s(%r)' % (type(self).__name__, str(self))
@@ -769,7 +1109,7 @@ class TemplateTag(object):
         alphanumeric values, underscores and dashes. Spaces are _not_ allowed.
     """
     try:
-      name, indices, functions = cls.TAG.match(tag).groups()
+      name, indices, functions = cls.TAG.fullmatch(tag).groups()
       return cls(name, cls._GetIndices(indices), cls._GetFunctions(functions))
     except AttributeError:
       raise TemplateSyntaxError('Invalid Tag syntax: %r' % tag)
@@ -784,29 +1124,40 @@ class TemplateTag(object):
     try:
       value = replacements[self.name]
       for index in self.indices:
+        if not self.ALLOWPRIVATE and index.startswith("_") and index.endswith("_"):
+          raise TemplateKeyError("Private index is not permitted")
         value = self._GetIndex(value, index)
+      if isinstance(value, JITTag):
+        return value(**replacements)
       return value
     except KeyError:
       raise TemplateNameError('No replacement with name %r' % self.name)
+    except TemplateKeyError as error:
+      raise TemplateKeyError('%s on %r' % (error, self.name))
 
   @classmethod
   def ApplyFunction(cls, func, value):
-    closure = cls.FUNC_CLOSURE.match(func)
-    try:
-      if not closure:
-        return TAG_FUNCTIONS[func](value)
+    closure = cls.FUNC_CLOSURE.fullmatch(func)
+    args = None
+    if closure:
       func, args = closure.groups()
-      #XXX(Elmer): This uses eval, it's so much easier than lexing and parsing
-      args = eval(args + ',') if args.strip() else ()
-      return TAG_FUNCTIONS[func](*args)(value)
+    functions = _TagFunctions()
+    if func not in functions:
+      raise TemplateFunctionError('Unknown template tag function %r' % func)
+    function = functions[func]
+    try:
+      if args is None:
+        return function(value)
+      args = EvaluateFilterArguments(args)
+      return function(*args)(value)
     except SyntaxError:
       raise TemplateSyntaxError('Invalid argument syntax: %r' % args)
     except TypeError as err_obj:
       raise TemplateTypeError(
           ('Templatefunction raised an TypeError %s(%s) ' % (func, value), err_obj))
-    except KeyError as err_obj:
+    except NameError as err_obj:
       raise TemplateNameError(
-          'Unknown template tag function %r' % err_obj.args[0])
+          'Access to scope outside of parser variables is not allowed: %r' % err_obj.args[0])
 
   def Parse(self, **kwds):
     """Returns the parsed string of the tag, using given replacements.
@@ -820,26 +1171,33 @@ class TemplateTag(object):
     After reducing indexes, functions are applied. As before, functions are
     applied one after the other. The second function works on the result of the
     first. If no functions are defined for a tag, the default tag function
-    will be applied. SafeString objects are exempt from this default function;
+    will be applied. HTMLsafestring and explicit Unsafestring objects are exempt from the default function;
     They will only be acted upon by functions as specified in the tag.
 
-    All tag functions are derived from the module constant TAG_FUNCTIONS, and
-    are looked up when requested. This means that if a function is changed after
-    the template has been created, the new function will be used instead.
+    Tag functions are looked up in the active parser's registry at render time,
+    or in TAG_FUNCTIONS for standalone tags. Updating a registered function
+    affects already cached templates.
     """
     try:
       value = self.GetValue(kwds)
     except (TemplateKeyError, TemplateNameError):
       # On any failure to get the given index, return the unmodified tag.
-      return str(self)
-    # Process functions, or apply default if value is not HTMLsafestring
+      return HTMLsafestring(str(self), unsafe=True)
+    # Process functions, or apply default if value is not HTML-safe
     if self.functions:
       for func in self.functions:
-        value = self.ApplyFunction(func, value)
-    else:
-      if not isinstance(value, Basesafestring):
-        value = TAG_FUNCTIONS['default'](value)
-    return str(value)
+        try:
+          value = self.ApplyFunction(func, value)
+        except TemplateFunctionError as error:
+          raise TemplateFunctionError('%s on %s' % (error, self))
+        except TemplateSyntaxError as error:
+          raise TemplateSyntaxError('%s on %s' % (error, self))
+    if not isinstance(value, (HTMLsafestring, Unsafestring)):
+      value = _TagFunctions()['default'](value)
+    # A custom default may return a plain or foreign string. Enforce HTML here.
+    if not isinstance(value, (HTMLsafestring, Unsafestring)):
+      value = HTMLsafestring(str(value), unsafe=True)
+    return value
 
   def Iterator(self, **kwds):
     """Parses the tag for iteration purposes.
@@ -850,15 +1208,14 @@ class TemplateTag(object):
     try:
       value = self.GetValue(kwds)
     except TemplateKeyError:
-      # On any failure to get the given index, return an empty iterator
+      # A missing index gives an empty iterator; a missing tag is an error.
       return ()
     for func in self.functions:
-      value = TAG_FUNCTIONS[func](value)
+      value = self.ApplyFunction(func, value)
     return iter(value)
 
-
-  @staticmethod
-  def _GetIndex(haystack, needle):
+  @classmethod
+  def _GetIndex(cls, haystack, needle):
     """Returns the `needle` from the `haystack` by index, key or attribute name.
 
     Arguments:
@@ -872,7 +1229,7 @@ class TemplateTag(object):
 
     Returns:
       obj: the object existing on `needle` in `haystack`.
-      """
+    """
     try:
       if needle.isdigit():
         try:
@@ -887,15 +1244,17 @@ class TemplateTag(object):
       except (KeyError, TypeError):
         # KeyError, `haystack` has no key `needle` but may have matching attr.
         # TypeError: `haystack` is no mapping but may have a matching attr.
+        if not cls.ALLOWPRIVATE and needle.startswith("_"):
+          raise TemplateKeyError("Private attribute is not permitted")
         return getattr(haystack, needle)
     except (AttributeError, LookupError):
-      raise TemplateKeyError('Item has no index, key or attribute %r.' % needle)
+      raise TemplateKeyError('Item has no index, key or attribute %r' % needle)
 
 
 class TemplateText(str):
   """A raw piece of template text, upon which no replacements will be done."""
   def __new__(cls, string):
-    return super(TemplateText, cls).__new__(cls, string)
+    return super().__new__(cls, string)
 
   def __repr__(self):
     """Returns the object representation of the TemplateText."""
@@ -906,11 +1265,154 @@ class TemplateText(str):
     return str(self)
 
 
+class JITTag(object):
+  """A retained callable definition, evaluated lazily once per render.
+
+  Results (including None and False) live in the active render scope,
+  not on this persistent object. Calls outside a render evaluate directly.
+  """
+
+  def __init__(self, function):
+    self.wrapped = function
+
+  def __call__(self, *args, **kwargs):
+    state = getattr(_render_local, 'state', None)
+    if state is not None and self in state.jit_results:
+      return state.jit_results[self]
+
+    try:
+      signature = inspect.signature(self.wrapped)
+    except (TypeError, ValueError):
+      signature = None
+    if signature is not None:
+      try:
+        signature.bind(*args, **kwargs)
+      except TypeError:
+        signature.bind()
+        args, kwargs = (), {}
+    result = self.wrapped(*args, **kwargs)
+    if state is not None:
+      state.jit_results[self] = result
+    return result
+
+  def PassReplacements(self, *args, **kwargs):
+    try:
+      self.result = self.wrapped(*args, **kwargs)
+    except TypeError as msg: # the lambda does not expect params
+      self.result = self.wrapped()
+    return self.result
+
+  def __getattr__(self, name):
+    if not self.result:
+      self()
+    if isinstance(self.result, dict):
+      attr_exists = name in self.result.keys()
+      if attr_exists:
+        return self.result[name]
+      raise AttributeError('Key does not exist')
+    return getattr(super(), name)
+
+
+class SparseList(list):
+  """A spare list implementation to allow us to set the nth item on a list"""
+  def __setitem__(self, index, value):
+    missing = index - len(self) + 1
+    if missing > 0:
+      self.extend([None] * missing)
+    super().__setitem__(index, value)
+
+  def __getitem__(self, index):
+    """Return the value at the index, and None of that index was not available
+    instead of raisig IndexError
+    """
+    try:
+      return super().__getitem__(index)
+    except IndexError:
+      return None
+
+
+class AstVisitor(ast.NodeVisitor):
+  """Validate the entire expression; not an isolation boundary for untrusted templates."""
+
+  def __init__(self, whitelists):
+    self.whitelists = {
+        'functions': dict(whitelists['functions']),
+        'operators': tuple(whitelists['operators']),
+    }
+
+  def visit(self, node):
+    if not isinstance(node, self.whitelists['operators']):
+      raise TemplateEvaluationError('Unsupported operation: %s' % type(node).__name__)
+    return super().visit(node)
+
+  def visit_Constant(self, node):
+    if type(node.value) not in ALLOWED_CONSTANT_TYPES:
+      raise TemplateEvaluationError('Unsupported literal: %s' % type(node.value).__name__)
+
+  def visit_Name(self, node):
+    if node.id == '__builtins__':
+      raise TemplateEvaluationError('Access to builtins is not permitted')
+
+  def visit_Call(self, call):
+    if not isinstance(call.func, ast.Name):
+      raise TemplateEvaluationError('Only named function calls are permitted')
+    if not callable(self.whitelists['functions'].get(call.func.id)):
+      raise TemplateEvaluationError('Unsupported function: %s' % call.func.id)
+    if any(keyword.arg is None for keyword in call.keywords):
+      raise TemplateEvaluationError('Unpacked keyword arguments are not permitted')
+    self.generic_visit(call)
+
+
+def LimitedEval(expr, astvisitor, evallocals=None):
+  """Evaluate an allowed expression while preserving lazy local lookups."""
+  tree = ast.parse(expr, mode='eval')
+  astvisitor.visit(tree)
+  evalglobals = dict(astvisitor.whitelists['functions'])
+  evalglobals['__builtins__'] = {}
+  return eval(compile(tree, "<string>", "eval"), evalglobals,
+      {} if evallocals is None else evallocals)
+
+
+def EvaluateFilterArguments(args):
+  """Filter arguments may contain literals and arithmetic, not names or calls."""
+  if not args.strip():
+    return ()
+  allowed = tuple(node for node in EVALWHITELIST['operators']
+                  if node not in (ast.Call, ast.Name, ast.keyword))
+  visitor = AstVisitor({'functions': {}, 'operators': allowed +
+      (ast.Tuple, ast.List, ast.Dict, ast.Set)})
+  try:
+    return LimitedEval(args + ',', visitor)
+  except TemplateEvaluationError as error:
+    raise TemplateNameError(str(error)) from error
+
+
+def HTMLValue(value):
+  """Encode the current representation for HTML; do not decode another context."""
+  if isinstance(value, HTMLsafestring):
+    return value
+  return HTMLsafestring(str(value), unsafe=True)
+
+
+def HashContent(string):
+  """Version identifier for the exact template source served to clients."""
+  return hashlib.sha256(string.encode('utf-8')).hexdigest()
+
+
+def HashContent(string):
+  """Helper function for hashing of template files, this is needed to allow
+  users to download raw templates on their own which they know the hash for."""
+  return hashlib.sha256(string.encode('utf-8')).hexdigest()
+
+
 TAG_FUNCTIONS = {
-    'default': lambda d: HTMLsafestring('') + d,
-    'html': lambda d: HTMLsafestring('') + d,
-    'raw': lambda x: x,
-    'url': lambda d: URLqueryargumentsafestring(d, unsafe=True),
+    'default': HTMLValue,
+    'html': HTMLValue,
+    'htmlsource': lambda d: HTMLsafestring(d, unsafe=True),
+    'raw': lambda d: Unsafestring(d),
+    'url': lambda d: HTMLValue(URLqueryargumentsafestring(d, unsafe=True)),
+    'urlpath': lambda d: HTMLValue(URLpathsegmentsafestring(d, unsafe=True)),
+    'type': type,
     'items': lambda d: list(d.items()),
     'values': lambda d: list(d.values()),
     'sorted': sorted,

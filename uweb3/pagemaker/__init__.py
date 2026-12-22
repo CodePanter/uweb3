@@ -3,29 +3,33 @@
 
 import datetime
 import logging
+import magic
 import mimetypes
 import os
 import pyclbr
 import sys
 import threading
 import time
+import hashlib
+import glob
+from email.utils import formatdate
 from base64 import b64encode
 from pymysql import Error as pymysqlerr
 
-import uweb3
-from uweb3.model import SecureCookie
 
+import uweb3
+from uweb3.request import IndexedFieldStorage
+from ..connections import ConnectionManager
 from .. import response, templateparser
-from .new_login import Users
+from ..libs.paths import BasePath, PathOutsideBase
 
 RFC_1123_DATE = '%a, %d %b %Y %T GMT'
-
 
 class ReloadModules(Exception):
   """Signals the handler that it should reload the pageclass"""
 
 
-class CacheStorage(object):
+class CacheStorage:
   """A (semi) persistent storage for the PageMaker."""
   def __init__(self):
     super(CacheStorage, self).__init__()
@@ -60,7 +64,8 @@ class CacheStorage(object):
 
   def Set(self, key, value):
     """Sets the `key` in the dictionary storage to `value`."""
-    self._dict[key] = value
+    with self._lock:
+      self._dict[key] = value
 
   def SetDefault(self, key, default=None):
     """Returns the value for `key` or sets it to `default` if it doesn't exist.
@@ -142,122 +147,39 @@ class MimeTypeDict(dict):
     if kwargs:
       self.update(kwargs)
 
-class BasePageMaker(object):
-  """Provides the base pagemaker methods for all the html generators."""
+
+class XSRFToken:
+  def __init__(self, seed, remote_addr):
+    self.seed = seed
+    self.remote_addr = remote_addr
+    self.unix_today = time.mktime(datetime.datetime.now().date().timetuple())
+
+  def generate_token(self):
+    """Generate an XSRF token
+
+    XSRF token is generated based on the unix timestamp from today,
+    a randomly generated seed and the IP addres from the request
+    """
+    hashed = (str(self.unix_today) + self.seed + self.remote_addr).encode('utf-8')
+    h = hashlib.new('ripemd160')
+    h.update(hashed)
+    return h.hexdigest()
+
+
+class Base:
   # Constant for persistent storage accross requests. This will be accessible
   # by all threads of the same application (in the same Python process).
   PERSISTENT = CacheStorage()
   # Base paths for templates and public data. These are used in the PageMaker
   # classmethods that set up paths specific for that pagemaker.
-  PUBLIC_DIR = 'static'
   TEMPLATE_DIR = 'templates'
-  _registery = []
 
-  # Default Static() handler cache durations, per MIMEtype, in days
-  CACHE_DURATION = MimeTypeDict({'text': 7, 'image': 30, 'application': 7})
-
-  def __init__(self, req, config=None, secure_cookie_secret=None, executing_path=None):
-    """sets up the template parser and database connections
-
-    Arguments:
-      @ req: request.Request
-        The originating request, including environment, GET, POST and cookies.
-      % config: dict ~~ None
-        Configuration for the pagemaker, with database connection information
-        and other settings. This will be available through `self.options`.
-    """
-    self.__SetupPaths(executing_path)
-    self.req = req
-    self.cookies = req.vars['cookie']
-    self.get = req.vars['get']
-    self.post = req.vars['post']
-    self.options = config or {}
+  def __init__(self):
     self.persistent = self.PERSISTENT
-    self.secure_cookie_connection = (self.req, self.cookies, secure_cookie_secret)
-    # self.user = self._GetLoggedInUser()
-
-  def _PostRequest(self, response):
-    if response.status == '500 Internal Server Error':
-      if not hasattr(self, 'connection_error'): #this is set when we try and create a connection but it failed
-        self.connection_error = False
-        if hasattr(self, 'connection'):
-            if self.connection.open:
-              self.connection.close()
-              self.persistent.Del("__mysql")
-    return response
-
-  def XSRFInvalidToken(self, command):
-    """Returns an error message regarding an incorrect XSRF token."""
-    page_data = self.parser.Parse('403.html', error=command,
-                                  **self.CommonBlocks('Invalid XSRF token'))
-    return uweb3.Response(content=page_data, httpcode=403)
-
-  # def _GetLoggedInUser(self):
-  #   """Checks if user is logged in based on cookie"""
-  #   scookie = SecureCookie(self.secure_cookie_connection)
-  #   if not scookie.cookiejar.get('login'):
-  #     return None
-  #   try:
-  #     user = scookie.cookiejar.get('login')
-  #   except Exception:
-  #     self.req.DeleteCookie('login')
-  #     return None
-  #   if not user:
-  #     return None
-  #   return Users(None, user)
-
-  @classmethod
-  def LoadModules(cls, default_routes='routes', excluded_files=('__init__', '.pyc')):
-    """Loops over all .py files apart from some exceptions in target directory
-    Looks for classes that contain pagemaker
-    """
-    bases = []
-    routes = os.path.join(os.getcwd(), default_routes)
-    for path, dirnames, filenames in os.walk(routes):
-      for filename in filenames:
-        name, ext = os.path.splitext(filename)
-        if name not in excluded_files and ext not in excluded_files:
-          f = os.path.relpath(os.path.join(os.getcwd(), default_routes, filename[:-3])).replace('/', '.')
-          example_data = pyclbr.readmodule_ex(f)
-          for name, data in example_data.items():
-            if hasattr(data, 'super'):
-              if 'PageMaker' in data.super[0]:
-                module = __import__(f, fromlist=[name])
-                bases.append(getattr(module, name))
-    return bases
+    self._request_parser = None
 
   def _PostInit(self):
-    """Method that gets called for derived classes of BasePageMaker."""
-
-  @classmethod
-  def __SetupPaths(cls, executing_path):
-    """This sets up the correct paths for the PageMaker subclasses.
-
-    From the passed in `cls`, it retrieves the filename. Of that path, the
-    directory is used as the working directory. Then, the module constants
-    PUBLIC_DIR and TEMPLATE_DIR are used to define class constants from.
-    """
-    # Unfortunately, mod_python does not always support retrieving the caller
-    # filename using sys.modules. In those cases we need to query the stack.
-    # pylint: disable=W0212
-    try:
-      local_file = os.path.abspath(sys.modules[cls.__module__].__file__)
-    except KeyError:
-      # This happens for old-style mod_python solutions: The pages file is
-      # imported through the mechanics of mod_pythoif '__mysql' not in self.persistent: (not package imports) and
-      # isn't known in sys modules. We use the CPython implementation details
-      # to get the correct executing file.
-      frame = sys._getframe()
-      initial = frame.f_code.co_filename
-      # pylint: enable=W0212
-      while initial == frame.f_code.co_filename:
-        if not frame.f_back:
-          break  # This happens during exception handling of DebuggingPageMaker
-        frame = frame.f_back
-      local_file = frame.f_code.co_filename
-    cls.LOCAL_DIR = cls_dir = executing_path
-    cls.PUBLIC_DIR = os.path.join(cls_dir, cls.PUBLIC_DIR)
-    cls.TEMPLATE_DIR = os.path.join(cls_dir, cls.TEMPLATE_DIR)
+    pass
 
   @property
   def parser(self):
@@ -267,17 +189,255 @@ class BasePageMaker(object):
     assigned in there, this path will be used.
     Otherwise, the `TEMPLATE_DIR` will be used to load templates from.
     """
-    if '__parser' not in self.persistent:
-      self.persistent.Set('__parser', templateparser.Parser(
-          self.options.get('templates', {}).get('path', self.TEMPLATE_DIR)))
-    return self.persistent.Get('__parser')
+    if self._request_parser is None:
+      # uWeb3 serves one request at a time per process. Persist compiled
+      # templates and policy, but reset request state on every acquisition.
+      app_root = os.path.realpath(getattr(self, 'LOCAL_DIR', os.getcwd()))
+      base = BasePath.from_config(app_root,
+          self.options.get('templates', {}).get('path', self.TEMPLATE_DIR))
+      key = self._ParserCacheKey(app_root, base.root)
+      try:
+        parser = self.persistent.Get(key)
+      except KeyError:
+        parser = templateparser.Parser(base.root)
+        self._ConfigureParser(parser)
+        self.persistent.Set(key, parser)
+      parser.BeginRequest(dictoutput=self.req.noparse)
+      self._request_parser = parser
+    self._request_parser.dictoutput = self.req.noparse
+    return self._request_parser
+
+  def _ParserCacheKey(self, app_root, template_root):
+    """Override if applications with the same roots need distinct policies."""
+    return ('__parser', type(self), app_root, template_root)
+
+  def _ConfigureParser(self, parser):
+    """Configure application policy, persistent tags and preloads once."""
+    pass
+
+  def _EndParserRequest(self):
+    """Release transient state without evicting the cached parser."""
+    if self._request_parser is not None:
+      self._request_parser.EndRequest()
+      self._request_parser = None
+
+
+class WebsocketPageMaker(Base):
+  """Pagemaker for the websocket routes.
+  This is different from the BasePageMaker as we choose to not have a database connection
+  in our WebSocketPageMaker.
+
+  This class lacks pretty much all functionality that the BasePageMaker has.
+  """
+
+  #TODO: Add request to pagemaker?
+  def Connect(self, sid, env):
+    """This is the connect event,
+    sets the req variable that contains the request headers.
+    """
+    print(f"User connected with SocketID {sid}: ")
+    self.req = env
+
+
+class XSRFMixin:
+  """Provides XSRF protection by enabling setting xsrf token cookies, checking
+  them and setting a flag based on their value
+
+  A seperate decorator can then be used to clear the POST/GET/PUT variables if
+  needed in specific pagemaker functions depending on that page's security
+  context.
+  """
+  XSRFCOOKIE = 'xsrf'
+  XSRF_seed = str(os.urandom(32))
+
+  def validatexsrf(self):
+    """Sets the invalid_xsrf_token flag to true or false"""
+    self.invalid_xsrf_token = False
+    if self.req.method != 'GET': # GET calls will be ignored, but will set a cookie
+      self.invalid_xsrf_token = True
+      try:
+        user_supplied_xsrf_token = getattr(self, self.req.method.lower()).getfirst(self.XSRFCOOKIE)
+        self.invalid_xsrf_token = (self.cookies.get(self.XSRFCOOKIE) != user_supplied_xsrf_token)
+      except Exception:
+        # any error in looking up the cookie of the supplied post vars will result in a invalid xsrf token flag
+        pass
+    # If no cookie is present, set it.
+    self._Set_XSRF_cookie()
+
+  def _Set_XSRF_cookie(self):
+    """This creates a new XSRF token for this client, which is IP bound, and
+    stores it in a cookie.
+    """
+    xsrf_cookie = self.cookies.get(self.XSRFCOOKIE, False)
+    if not xsrf_cookie:
+      xsrf_cookie = XSRFToken(self.XSRF_seed, self.req.env['REAL_REMOTE_ADDR']).generate_token()
+      self.req.AddCookie(self.XSRFCOOKIE, xsrf_cookie, path="/", httponly=True)
+    return xsrf_cookie
+
+  def XSRFInvalidToken(self):
+    """Returns an error message regarding an incorrect XSRF token."""
+    errorpage = templateparser.FileTemplate(os.path.join(
+        os.path.dirname(__file__), 'http_403.html'))
+    error = """Your browser did not send us the correct token, any token at all, or a timed out token.
+    Because of this we cannot allow you to perform this action at this time. Please refresh the previous page and try again."""
+
+    return uweb3.Response(content=errorpage.Parse(error=error),
+        httpcode=403, headers=self.req.response.headers)
+
+  def _Get_XSRF(self):
+    """Easy access to the XSRF token"""
+    try:
+      return self.cookies[self.XSRFCOOKIE]
+    except KeyError:
+      return self._Set_XSRF_cookie()
+
+
+class LoginMixin:
+  """This mixin provides a few methods that help with handling logins, sessions
+  and related database/cookie interaction"""
+
+  def _ReadSession(self):
+    return NotImplemented
+
+  @property
+  def user(self):
+    """Returns the current user"""
+    if not hasattr(self, '_user') or not self._user:
+      try:
+        self._user = self._ReadSession()
+      except ValueError:
+        self._user = False
+    return self._user
+
+
+class BasePageMaker(Base):
+  """Provides the base pagemaker methods for all the html generators."""
+
+  PUBLIC_DIR = 'static'
+  # Default Static() handler cache durations, per MIMEtype, in days
+  CACHE_DURATION = MimeTypeDict(
+    {'text': 7,
+     'image': 30,
+     'application': 7,
+     'text/css': 7})
+
+  def __init__(self,
+              req,
+              config=None,
+              executing_path=None):
+    """sets up the template parser and database connections.
+
+    Arguments:
+      @ req: request.Request
+        The originating request, including environment, GET, POST and cookies.
+      % config: dict ~~ None
+        Configuration for the pagemaker, with database connection information
+        and other settings. This will be available through `self.options`.
+      % executing_path: str/path
+        This is the path to the uWeb3 routing file.
+    """
+    super(BasePageMaker, self).__init__()
+    self.req = req
+    self.cookies = req.vars['cookie']
+    self.get = req.vars['get']
+    self.post = req.vars['post'] if 'post' in req.vars else IndexedFieldStorage()
+    self.put = req.vars['put'] if 'put' in req.vars else IndexedFieldStorage()
+    self.delete = req.vars['delete'] if 'delete' in req.vars else IndexedFieldStorage()
+    self.files = req.vars['files'] if 'files' in req.vars else {}
+    self.config = config or None
+    self.options = config.options if config else {}
+    self.__SetupPaths(executing_path)
+    self.debug = DebuggerMixin in self.__class__.__mro__
+    # Share a manager between PageMakers of the same application, including
+    # the fallback PageMaker, without sharing connections across applications.
+    connection_key = ('__connection', self.LOCAL_DIR, id(self.config))
+    try:
+      self.connection = self.persistent.Get(connection_key)
+    except KeyError:
+      self.connection = ConnectionManager(self.config, self.options, self.debug)
+      self.persistent.Set(connection_key, self.connection)
+    self.connection.BeginRequest(self.req)
+
+  def __str__(self):
+    return str(type(self))
+
+  @classmethod
+  def LoadModules(cls, routes='routes/*.py'):
+    """Loops over all .py files apart from some exceptions in target directory
+    Looks for classes that contain pagemaker
+
+    Arguments:
+      % default_routes: str
+        Location to your route files. Defaults to routes/*.py
+        Supports glob style syntax, non recursive.
+    """
+    bases = []
+    for file in glob.glob(routes):
+      module = os.path.relpath(os.path.join(os.getcwd(), file[:-3])).replace('/', '.')
+      classlist = pyclbr.readmodule_ex(module)
+      for name, data in classlist.items():
+        if hasattr(data, 'super') and 'PageMaker' in data.super[0]:
+          module = __import__(file, fromlist=[name])
+          bases.append(getattr(module, name))
+    return bases
+
+  def _PostInit(self):
+    """Method that gets called for derived classes of BasePageMaker."""
+
+  def _ConnectionRollback(self):
+    """Roll back all connections, this method can be overwritten by the user"""
+    self.connection.Rollback()
+
+  def __SetupPaths(self, executing_path):
+    """Resolve trusted subclass defaults per instance, not on the class."""
+    if executing_path is None:
+      executing_path = os.path.dirname(os.path.abspath(sys.modules[type(self).__module__].__file__))
+    self.LOCAL_DIR = os.path.realpath(executing_path)
+    self.public_base = BasePath.from_config(self.LOCAL_DIR,
+        self.options.get('static', {}).get('path', type(self).PUBLIC_DIR))
+    self.PUBLIC_DIR = self.public_base.root
+    self.TEMPLATE_DIR = BasePath.from_config(self.LOCAL_DIR, type(self).TEMPLATE_DIR).root
+
+  def Static(self, rel_path, content_type=None):
+    """Read an already-decoded relative public resource; invalid paths are 404."""
+    try:
+      with self.public_base.open(rel_path, url_path=True) as staticfile:
+        info = os.fstat(staticfile.fileno())
+        content = staticfile.read()
+      if not content_type:
+        content_type, _encoding = mimetypes.guess_type(os.fspath(rel_path))
+      if not content_type:
+        content_type = magic.from_buffer(content, mime=True)
+      if not content_type:
+        content_type = 'application/octet-stream'
+      cache_days = self.CACHE_DURATION.get(content_type, 0)
+      return response.Response(content=content,
+          content_type=content_type,
+          headers={'Expires': formatdate(time.time() + cache_days*86400, usegmt=True),
+                   'cache-control': 'max-age=%d' % (cache_days*86400),
+                   'last-modified': formatdate(info.st_mtime, usegmt=True),
+                   'content-length': len(content),
+                   'X-Content-Type-Options': 'nosniff'})
+    except (OSError, PathOutsideBase):
+      return self._StaticNotFound(rel_path)
+
+  def _StaticNotFound(self, _path):
+    message = 'This is not the path you\'re looking for. No such file %r' % (
+      self.req.env['PATH_INFO'])
+    return response.Response(message, content_type='text/plain', httpcode=404)
+
+  def _NotFound(self, _path):
+    message = 'This is not the path you\'re looking for. No such path %r' % (
+      self.req.env['PATH_INFO'])
+    return response.Response(message, content_type='text/plain', httpcode=404)
 
   def InternalServerError(self, exc_type, exc_value, traceback):
     """Returns a plain text notification about an internal server error."""
+    self.req.errorlogger.error(
+        'INTERNAL SERVER ERROR (HTTP 500) DURING PROCESSING OF %r',
+        self.req.path, exc_info=(exc_type, exc_value, traceback))
     error = 'INTERNAL SERVER ERROR (HTTP 500) DURING PROCESSING OF %r' % (
                 self.req.path)
-    self.req.registry.logger.error(
-        error, exc_info=(exc_type, exc_value, traceback))
     return response.Response(
         content=error, content_type='text/plain', httpcode=500)
 
@@ -286,37 +446,23 @@ class BasePageMaker(object):
     """Raises `ReloadModules`, telling the Handler() to reload its pageclass."""
     raise ReloadModules('Reloading ... ')
 
-  def _GetXSRF(self):
-    if 'xsrf' in self.cookies:
-      return self.cookies['xsrf']
-    return None
-
-  def CommonBlocks(self, title, page_id=None, scripts=None):
-    """Returns a dictionary with the header and footer in it."""
-    if not page_id:
-      page_id = title.replace(' ', '_').lower()
-
-    return {'header': self.parser.Parse(
-                'header.html', title=title, page_id=page_id, user=self.user
-                ),
-            'footer': self.parser.Parse(
-                'footer.html', year=time.strftime('%Y'), user=self.user,
-                page_id=page_id, scripts=scripts
-                ),
-            'page_id': page_id,
-            'xsrftoken': self._GetXSRF(),
-            }
+  def CloseRequestConnections(self):
+    """Method that gets called after each request to close 'request' based
+    connections like signedcookieStores"""
+    try:
+      self.connection.PostRequest(self.req)
+    finally:
+      self._EndParserRequest()
 
 
-class DebuggerMixin(object):
+class DebuggerMixin:
   """Replaces the default handler for Internal Server Errors.
 
   This one prints a host of debugging and request information, though it still
   lacks interactive functions.
   """
   CACHE_DURATION = MimeTypeDict({})
-  ERROR_TEMPLATE = templateparser.FileTemplate(os.path.join(
-      os.path.dirname(__file__), 'http_500.html'))
+  ERROR_TEMPLATE = 'http_500.html'
 
   def _ParseStackFrames(self, stack):
     """Generates list items for traceback information.
@@ -366,7 +512,7 @@ class DebuggerMixin(object):
 
   def InternalServerError(self, exc_type, exc_value, traceback):
     """Returns a HTTP 500 response with detailed failure analysis."""
-    self.req.registry.logger.error(
+    self.req.errorlogger.error(
         'INTERNAL SERVER ERROR (HTTP 500) DURING PROCESSING OF %r',
         self.req.path, exc_info=(exc_type, exc_value, traceback))
     exception_data = {
@@ -377,12 +523,15 @@ class DebuggerMixin(object):
         'error_for_error': False,
         'exc': {'type': exc_type, 'value': exc_value,
                 'traceback': self._ParseStackFrames(traceback)}}
+
+    error_template = templateparser.FileTemplate(os.path.join(
+      os.path.dirname(__file__), self.ERROR_TEMPLATE))
     try:
       return response.Response(
-          self.ERROR_TEMPLATE.Parse(**exception_data), httpcode=500)
+          error_template.Parse(**exception_data), httpcode=500)
     except Exception:
       exc_type, exc_value, traceback = sys.exc_info()
-      self.req.registry.logger.critical(
+      self.req.errorlogger.error(
           'INTERNAL SERVER ERROR (HTTP 500) DURING PROCESSING OF ERROR PAGE',
           exc_info=(exc_type, exc_value, traceback))
       exception_data['error_for_error'] = True
@@ -390,134 +539,110 @@ class DebuggerMixin(object):
       exception_data['exc'] = {'type': exc_type, 'value': exc_value,
                                'traceback': self._ParseStackFrames(traceback)}
       return response.Response(
-          self.ERROR_TEMPLATE.Parse(**exception_data), httpcode=500)
-
-class MongoMixin(object):
-  """Adds MongoDB support to PageMaker."""
-  @property
-  def mongo(self):
-    """Returns a MongoDB database connection."""
-    if '__mongo' not in self.persistent:
-      import pymongo
-      mongo_config = self.options.get('mongo', {})
-      connection = pymongo.connection.Connection(
-          host=mongo_config.get('host'),
-          port=mongo_config.get('port'))
-      if 'database' in mongo_config:
-        self.persistent.Set('__mongo', connection[mongo_config['database']])
-      else:
-        self.persistent.Set('__mongo', connection)
-    return self.persistent.Get('__mongo')
+          error_template.Parse(**exception_data), httpcode=500)
 
 
-class SqlAlchemyMixin(object):
-  """Adds MysqlAlchemy connection to PageMaker."""
+class CSPMixin:
+  """Provides CSP header output.
 
-  @property
-  def engine(self):
-    if '__sql_alchemy' not in self.persistent:
-      from sqlalchemy import create_engine
-      mysql_config = self.options['mysql']
-      engine = create_engine('mysql://{username}:{password}@{host}/{database}'.format(
-          username=mysql_config.get('user'),
-          password=mysql_config.get('password'),
-          host=mysql_config.get('host', 'localhost'),
-          database=mysql_config.get('database')), pool_size=5, max_overflow=0)
-      self.persistent.Set('__sql_alchemy', engine)
-    return self.persistent.Get('__sql_alchemy')
-
-  @property
-  def session(self):
-    from sqlalchemy.orm import sessionmaker
-    Session = sessionmaker()
-    Session.configure(bind=self.engine, expire_on_commit=False)
-    return Session()
-
-class MysqlMixin(object):
-  """Adds MySQL support to PageMaker."""
-  @property
-  def connection(self):
-    """Returns a MySQL database connection."""
-    try:
-      if '__mysql' not in self.persistent:
-        from underdark.libs.sqltalk import mysql
-        mysql_config = self.options['mysql']
-        self.persistent.Set('__mysql', mysql.Connect(
-            host=mysql_config.get('host', 'localhost'),
-            user=mysql_config.get('user'),
-            passwd=mysql_config.get('password'),
-            db=mysql_config.get('database'),
-            charset=mysql_config.get('charset', 'utf8'),
-            debug=DebuggerMixin in self.__class__.__mro__))
-      return self.persistent.Get('__mysql')
-    except Exception as e:
-      self.connection_error = True
-      raise e
-
-
-
-class SqliteMixin(object):
-  """Adds SQLite support to PageMaker."""
-  @property
-  def connection(self):
-    """Returns an SQLite database connection."""
-    if '__sqlite' not in self.persistent:
-      from underdark.libs.sqltalk import sqlite
-      self.persistent.Set('__sqlite', sqlite.Connect(
-          self.options['sqlite']['database']))
-    return self.persistent.Get('__sqlite')
-
-class SmorgasbordMixin(object):
-  """Provides multiple-database connectivity.
-
-  This enables a developer to use a single 'connection' property (`bord`) which
-  can be used for regular relation database and MongoDB access. The caller will
-  be given the relation database connection, unless Smorgasbord is aware of
-  the caller's needs for another database connection.
+  https://content-security-policy.com/
   """
-  class Connections(dict):
-    """Connection autoloading class for Smorgasbord."""
-    def __init__(self, pagemaker):
-      super(SmorgasbordMixin.Connections, self).__init__()
-      self.pagemaker = pagemaker
+  _csp = {
+        "default-src": ("'none'",),
+        "object-src": ("'none'",),
+        "script-src":  ("'none'",),
+        "style-src":  ("'none'",),
+        "form-action":  ("'none'",),
+        "connect-src":  ("'none'",),
+        "img-src":  ("'none'",),
+        "font-src":  ("'none'",),
+        "frame-ancestors":  ("'none'",),
+        "base-uri": ("'none'",)
+  }
 
-    def __getitem__(self, key):
-      """Returns the requested database connection type.
+  def _SetCsp(self, resourcetype="default-src", urls=("'self'", ), append=True):
+    """Add a new CSP url to the csp headers for the given resourcetype.
 
-      If the database connection type isn't locally available, it is retrieved
-      using one of the _Load* methods.
-      """
-      try:
-        return super(SmorgasbordMixin.Connections, self).__getitem__(key)
-      except KeyError:
-        return self.setdefault(key, getattr(self, '_Load%s' % key.title())())
+    resourcetype is any of the CSP resource types as defined in:
+      https://content-security-policy.com/#directive
+      defaults to: default-src
 
-    def _LoadMongo(self):
-      """Returns the PageMaker's MongoDB connection."""
-      return self.pagemaker.mongo
+    urls should be one or more of:
+      https://content-security-policy.com/#source_list
+      default to 'self'
+      string or tuple/list is allowed
 
-    def _LoadRelational(self):
-      """Returns the PageMaker's relational database connection."""
-      return self.pagemaker.connection
+    By default this appends to the already present list of sources for the given
+    resourcetype
 
-  @property
-  def bord(self):
-    """Returns a Smorgasbord of autoloading database connections."""
-    if '__bord' not in self.persistent:
-      from .. import model
-      self.persistent.Set('__bord', model.Smorgasbord(
-          connections=SmorgasbordMixin.Connections(self)))
-    return self.persistent.Get('__bord')
+    """
+    if isinstance(urls, str):
+      urls = [urls, ]
+    else:
+      urls = list(urls) if type(urls) == tuple else urls
+    if resourcetype not in self._csp:
+      self._csp[resourcetype] = []
+    if self._csp[resourcetype] == "'none'" or not append:
+      self._csp[resourcetype] = urls
+      return
+    self._csp[resourcetype].extend(urls)
+
+  def _CSPFromConfig(self, config):
+    """sets the CSP headers from a Dictionary
+    Dict keys should be resourcetypes, values should be lists of urls
+
+    resourcetype is any of the CSP resource types as defined in:
+      https://content-security-policy.com/#directive
+
+    urls are in the form:
+      https://content-security-policy.com/#source_list
+    """
+    self._csp = config
+
+  def _CSPheaders(self):
+    """Adds the constructed CSP header to the request"""
+    csp = '; '.join(
+        "%s %s" % (key, ' '.join(value)) for key, value in self._csp.items())
+    self.req.AddHeader('Content-Security-Policy', csp)
+
+
+class SparseAsyncPages(BasePageMaker):
+  """This mixin provides the template download functionality for client side
+  parsing based on the sparse json output functionality in the templateparser.
+
+  The client is to download the template, (and cache them themselves, and do
+  replacements on their own based on the sparse page output they received.
+  """
+  def SparseTemplateProvider(self, content_hash, path):
+    """This provides the client with the raw template as used by the server side
+    templateparser."""
+    # This endpoint deliberately publishes template source. Its hash is a
+    # version identifier, NOT authorization. Projects must restrict routes
+    # or the published template set if templates are not intended to be public.
+    try:
+      parser = self.parser
+      with parser.template_base.open(path, 'r', encoding=parser.templateEncoding) as source:
+        template = source.read()
+    except (OSError, PathOutsideBase):
+      return response.Response("This template does not exist",
+                               content_type='text/plain', httpcode=404)
+    if templateparser.HashContent(template) != content_hash:
+      return response.Response("This template does not exist anymore",
+                               content_type='text/plain', httpcode=404)
+    return response.Response(template, content_type='text/plain')
+
+  def SparseRenderedProvider(self):
+    return response.Response(templateparser.FileTemplate(os.path.join(
+        os.path.dirname(__file__), 'sparserenderer.js')),
+        content_type='application/javascript')
 
 
 # ##############################################################################
 # Classes for public use (wildcard import)
 #
-class SqAlchemyPageMaker(SqlAlchemyMixin, BasePageMaker):
-  """The basic PageMaker class, providing MySQL support."""
+class PageMaker(XSRFMixin, BasePageMaker):
+  """The basic PageMaker class, providing XSRF support."""
 
-class PageMaker(MysqlMixin, BasePageMaker):
-  """The basic PageMaker class, providing MySQL support."""
 
 class DebuggingPageMaker(DebuggerMixin, PageMaker):
   """The same basic PageMaker, with added debugging on HTTP 500."""
