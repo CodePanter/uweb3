@@ -52,12 +52,12 @@ jobs:
         status=0
         # The legacy SQLAlchemy suite owns its schema; run it before the
         # SQLTalk suite, which creates similarly named tables.
-        python3 -m unittest test.test_model_alchemy || status=1
+        python3 -m unittest -v test.test_model_alchemy || status=1
         for file in test/test_*.py uweb3/tests/test_*.py; do
           if [ "$file" = test/test_model_alchemy.py ]; then continue; fi
-          python3 -m unittest discover -s "$(dirname "$file")" -p "$(basename "$file")" || status=1
+          python3 -m unittest -v discover -s "$(dirname "$file")" -p "$(basename "$file")" || status=1
         done
         # These older library suites do not follow the test_*.py convention.
-        python3 -m unittest uweb3.libs.safestring.test || status=1
-        python3 -m unittest uweb3.libs.sqltalk.sqlresult_test || status=1
+        python3 -m unittest -v uweb3.libs.safestring.test || status=1
+        python3 -m unittest -v uweb3.libs.sqltalk.sqlresult_test || status=1
         exit "$status"
