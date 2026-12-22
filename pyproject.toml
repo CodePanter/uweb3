@@ -1,3 +1,11 @@
+[project]
+requires-python = ">=3.10"
+name = "MicroWeb"
+version = "0.0.1.dev1"
+description = "A small web framework"
+authors = [{ name = "Jan Klopper", email = "jan@underdark.nl" }]
+readme = "README.rst"
+
 [build-system]
 requires = [
     "setuptools>=42",
