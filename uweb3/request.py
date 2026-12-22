@@ -182,108 +182,105 @@ class Request:
                     request_payload.decode(self.charset)
                 )
 
-        @property
-        def path(self):
-            return DecodeWSGIPath(self.env.get("PATH_INFO", ""))
+    @property
+    def path(self):
+        return DecodeWSGIPath(self.env.get("PATH_INFO", ""))
 
-        @property
-        def response(self):
-            if self._response is None:
-                self._response = responsetype.Response(headers=self._out_headers)
-            return self._response
+    @property
+    def response(self):
+        if self._response is None:
+            self._response = responsetype.Response(headers=self._out_headers)
+        return self._response
 
-        def Redirect(self, location, httpcode=307):
-            REDIRECT_PAGE = (
-                "<!DOCTYPE html><html><head><title>Page moved</title></head>"
-                '<body>Page moved, please follow <a href="{}">this link</a>'
-                "</body></html>"
-            ).format(location)
+    def Redirect(self, location, httpcode=307):
+        REDIRECT_PAGE = (
+            "<!DOCTYPE html><html><head><title>Page moved</title></head>"
+            '<body>Page moved, please follow <a href="{}">this link</a>'
+            "</body></html>"
+        ).format(location)
 
-            headers = {"Location": location}
-            if self.response.headers.get("Set-Cookie"):
-                headers["Set-Cookie"] = self.response.headers.get("Set-Cookie")
-            return response.Response(
-                content=REDIRECT_PAGE,
-                content_type=self.response.headers.get("Content-Type", "text/html"),
-                httpcode=httpcode,
-                headers=headers,
+        headers = {"Location": location}
+        if self.response.headers.get("Set-Cookie"):
+            headers["Set-Cookie"] = self.response.headers.get("Set-Cookie")
+        return responsetype.Response(
+            content=REDIRECT_PAGE,
+            content_type=self.response.headers.get("Content-Type", "text/html"),
+            httpcode=httpcode,
+            headers=headers,
+        )
+
+    def headers_from_env(self, env):
+        for key, value in env.items():
+            if key.startswith("HTTP_"):
+                yield key[5:].lower().replace("_", "-"), value
+
+    def AddCookie(self, key, value, **attrs):
+        """Adds a new cookie header to the response.
+
+        Arguments:
+          @ key: str
+            The name of the cookie.
+          @ value: str
+            The actual value to store in the cookie.
+          % expires: str ~~ None
+            The date + time when the cookie should expire. The format should be:
+            "Wdy, DD-Mon-YYYY HH:MM:SS GMT" and the time specified in UTC.
+            The default means the cookie never expires.
+            N.B. Specifying both this and `max_age` leads to undefined behavior.
+          % path: str ~~ '/'
+            The path for which this cookie is valid. This default ('/') is different
+            from the rule stated on Wikipedia: "If not specified, they default to
+            the domain and path of the object that was requested".
+          % domain: str ~~ None
+            The domain for which the cookie is valid. The default is that of the
+            requested domain.
+          % max_age: int
+            The number of seconds this cookie should be used for. After this period,
+            the cookie should be deleted by the client.
+            N.B. Specifying both this and `expires` leads to undefined behavior.
+          % secure: boolean
+            When True, the cookie is only used on https connections.
+          % httponly: boolean
+            When True, the cookie is only used for http(s) requests, and is not
+            accessible through Javascript (DOM).
+        """
+        if isinstance(value, (str)) and len(value.encode("utf-8")) >= MAX_COOKIE_LENGTH:
+            raise CookieTooBigError(
+                "Cookie is larger than %d bytes and wont be set" % MAX_COOKIE_LENGTH
             )
 
-        def headers_from_env(self, env):
-            for key, value in env.items():
-                if key.startswith("HTTP_"):
-                    yield key[5:].lower().replace("_", "-"), value
-
-        def AddCookie(self, key, value, **attrs):
-            """Adds a new cookie header to the response.
-
-            Arguments:
-              @ key: str
-                The name of the cookie.
-              @ value: str
-                The actual value to store in the cookie.
-              % expires: str ~~ None
-                The date + time when the cookie should expire. The format should be:
-                "Wdy, DD-Mon-YYYY HH:MM:SS GMT" and the time specified in UTC.
-                The default means the cookie never expires.
-                N.B. Specifying both this and `max_age` leads to undefined behavior.
-              % path: str ~~ '/'
-                The path for which this cookie is valid. This default ('/') is different
-                from the rule stated on Wikipedia: "If not specified, they default to
-                the domain and path of the object that was requested".
-              % domain: str ~~ None
-                The domain for which the cookie is valid. The default is that of the
-                requested domain.
-              % max_age: int
-                The number of seconds this cookie should be used for. After this period,
-                the cookie should be deleted by the client.
-                N.B. Specifying both this and `expires` leads to undefined behavior.
-              % secure: boolean
-                When True, the cookie is only used on https connections.
-              % httponly: boolean
-                When True, the cookie is only used for http(s) requests, and is not
-                accessible through Javascript (DOM).
-            """
-            if (
-                isinstance(value, (str))
-                and len(value.encode("utf-8")) >= MAX_COOKIE_LENGTH
-            ):
-                raise CookieTooBigError(
-                    "Cookie is larger than %d bytes and wont be set" % MAX_COOKIE_LENGTH
+        new_cookie = Cookie({key: value})
+        if "max_age" in attrs:
+            attrs["max-age"] = attrs.pop("max_age")
+        new_cookie[key].update(attrs)
+        if "samesite" not in attrs and "secure" not in attrs:
+            try:  # only supported from python 3.8 and up
+                attrs["samesite"] = (
+                    "Lax"  # set default to LAX for no secure (eg, local) sessions.
                 )
+            except cookie.CookieError:
+                pass
+        self.AddHeader("Set-Cookie", new_cookie[key].OutputString())
 
-            new_cookie = Cookie({key: value})
-            if "max_age" in attrs:
-                attrs["max-age"] = attrs.pop("max_age")
-            new_cookie[key].update(attrs)
-            if "samesite" not in attrs and "secure" not in attrs:
-                try:  # only supported from python 3.8 and up
-                    attrs["samesite"] = (
-                        "Lax"  # set default to LAX for no secure (eg, local) sessions.
-                    )
-                except cookie.CookieError:
-                    pass
-            self.AddHeader("Set-Cookie", new_cookie[key].OutputString())
-
-        def AddHeader(self, name, value):
-            if name == "Set-Cookie":
-                if not self.response.headers.get("Set-Cookie"):
-                    self.response.headers["Set-Cookie"] = [value]
-                    return
-                self.response.headers["Set-Cookie"].append(value)
+    def AddHeader(self, name, value):
+        if name == "Set-Cookie":
+            if not self.response.headers.get("Set-Cookie"):
+                self.response.headers["Set-Cookie"] = [value]
                 return
-            self.response.AddHeader(name, value)
+            self.response.headers["Set-Cookie"].append(value)
+            return
+        self.response.AddHeader(name, value)
 
-        def DeleteCookie(self, name):
-            """Deletes cookie by name
+    def DeleteCookie(self, name):
+        """Deletes cookie by name
 
-            Arguments
-            @ name: str
-            """
-            self.AddHeader(
-                "Set-Cookie",
-                f"{name}=deleted; expires=Thu, 01 Jan 1970 00:00:00 GMT;",
-            )
+        Arguments
+        @ name: str
+        """
+        self.AddHeader(
+            "Set-Cookie",
+            f"{name}=deleted; expires=Thu, 01 Jan 1970 00:00:00 GMT;",
+        )
 
 
 class FormField:
