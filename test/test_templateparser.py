@@ -1127,7 +1127,10 @@ class DictTemplateTagBasic(unittest.TestCase):
     def testUnreplacedUndefinedTag(self):
         """[BasicTag] Template tags without replacement are returned verbatim"""
         template = "Template with an [undefined] tag."
-        output = {"tags": {}, "templatecontent": "Template with an [undefined] tag."}
+        output = {
+            "tags": {"[undefined]": "[undefined]"},
+            "templatecontent": "Template with an [undefined] tag.",
+        }
         self.assertEqual(self.tmpl(template, dictoutput=True).Parse(), output)
 
     def testUnreplacedTag(self):

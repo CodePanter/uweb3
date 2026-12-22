@@ -338,7 +338,7 @@ class SQLiteTests(unittest.TestCase):
             "d DATE, data TEXT, creating TIMESTAMP, name TEXT, modulename TEXT, "
             "args TEXT, kwargs TEXT)"
         )
-        now = datetime.datetime.now(datetime.timezone.UTC)
+        now = datetime.datetime.now(datetime.UTC)
         with self.db as c:
             for created in (now - datetime.timedelta(seconds=100), now):
                 c.Insert(
