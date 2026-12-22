@@ -7,7 +7,7 @@ import unittest
 import weakref
 import gc
 
-ROOT = pathlib.Path(__file__).parent / 'uweb3'
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 # Isolate absent third-party database packages. Load the real base connector
 # and real manager from the replacement files, not a copied implementation.
 _absent = object()

@@ -289,6 +289,30 @@ class SQLiteTests(unittest.TestCase):
     with self.assertRaises(sqlite3.ProgrammingError):
       conn.execute('SELECT 1')
 
+  def test_manual_commit_visibility_for_both_connection_types(self):
+    for factory in (sqlite.Connect, sqlite.ThreadConnect):
+      with self.subTest(factory=factory.__name__), tempfile.TemporaryDirectory() as d:
+        path = str(Path(d) / 'test.db')
+        first = factory(path, disable_log=True)
+        second = sqlite.Connect(path, disable_log=True)
+        try:
+          with first as cursor:
+            cursor.Execute('CREATE TABLE product (ID INTEGER PRIMARY KEY, name TEXT)')
+          Product.autocommit(first, False)
+          item = Product.Create(first, {'name': 'Curaçao'})
+          self.assertEqual(Product.FromPrimary(first, item.key)['name'], 'Curaçao')
+          with self.assertRaises(model.NotExistError):
+            Product.FromPrimary(second, item.key)
+          Product.commit(first)
+          self.assertEqual(Product.FromPrimary(second, item.key)['name'], 'Curaçao')
+          pending = Product.Create(first, {'name': 'rollback'})
+          Product.rollback(first)
+          with self.assertRaises(model.NotExistError):
+            Product.FromPrimary(second, pending.key)
+        finally:
+          second.close()
+          first.close()
+
   def test_threaded_startup_failure(self):
     with tempfile.TemporaryDirectory() as d:
       with self.assertRaises(sqlite3.OperationalError):

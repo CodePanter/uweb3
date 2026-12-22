@@ -10,26 +10,9 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from model import SettingsManager, SecureCookie
+from uweb3.model import SettingsManager, SecureCookie
 
-# The real connectors/__init__.py also imports database drivers. Supply only
-# its relevant base-class contract here to keep these unit tests standalone.
-package = types.ModuleType('_signedcookie_connector_tests')
-
-class Connector:
-  _NAME = None
-  @classmethod
-  def Name(cls):
-    return cls._NAME or cls.__name__[0].lower() + cls.__name__[1:]
-
-package.Connector = Connector
-package.__path__ = []
-sys.modules[package.__name__] = package
-path = Path(__file__).parent / 'uweb3' / 'connectors' / 'SignedCookie.py'
-spec = importlib.util.spec_from_file_location(package.__name__ + '.SignedCookie', path)
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-SignedCookie = module.SignedCookie
+from uweb3.connectors.SignedCookie import SignedCookie
 
 
 class Request:
@@ -65,6 +48,30 @@ class SignedCookieConnectorTests(unittest.TestCase):
   def connector(self, request=None):
     return SignedCookie(self.config, self.config.options, request or Request())
 
+  def test_manual_transaction_using_connection_manager(self):
+    from uweb3.connections import ConnectionManager
+    request = Request()
+    manager = ConnectionManager(None, {'signedCookie': {'secret': 'configured'}}, False)
+    manager.BeginRequest(request)
+    Session.autocommit(manager, False)
+    cookie = Session.Create(manager, {'user_id': 1})
+    self.assertEqual(cookie.Read(), {'user_id': 1})
+    self.assertEqual(request.headers, [])
+    Session.rollback(manager)
+    self.assertFalse(cookie.valid)
+    Session.Create(manager, {'user_id': 2})
+    Session.commit(manager)
+    self.assertEqual(len(request.headers), 1)
+    cookie = Session(manager)
+    cookie.Delete()
+    self.assertFalse(cookie.valid)
+    Session.rollback(manager)
+    self.assertEqual(cookie.Read(), {'user_id': 2})
+    cookie.Delete()
+    manager.PostRequest(request)
+    self.assertEqual(len(request.headers), 1)
+    self.assertEqual(request.vars['cookie']['session'], request.headers[0][1])
+
   def test_provision_and_persist(self):
     first = self.connector()
     second = SignedCookie(SettingsManager(self.filename), {}, Request())
@@ -96,7 +103,7 @@ class SignedCookieConnectorTests(unittest.TestCase):
   def test_no_settings_manager(self):
     request = Request()
     connector = SignedCookie(None, {'signedCookie': {'secret': 'configured'}}, request)
-    self.assertEqual(connector.connection, (request, request.vars['cookie'], 'configured'))
+    self.assertEqual(tuple(connector.connection), (request, request.vars['cookie'], 'configured'))
     with self.assertRaises(ValueError):
       SignedCookie(None, {}, request)
 

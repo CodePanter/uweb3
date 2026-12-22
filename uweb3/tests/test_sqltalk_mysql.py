@@ -80,6 +80,21 @@ class MySQLTests(unittest.TestCase):
     self.db.commit.assert_called_once()
     self.assertFalse(self.db.lock.locked())
 
+  def test_explicit_manual_transaction_mode(self):
+    from uweb3.model import Record
+    Record.autocommit(self.db, False)
+    with self.db:
+      pass
+    with self.db:
+      pass
+    self.db.commit.assert_not_called()
+    Record.commit(self.db)
+    self.db.commit.assert_called_once()
+    Record.autocommit(self.db, True)
+    with self.db:
+      pass
+    self.assertEqual(self.db.commit.call_count, 2)
+
   def test_begin_failure_releases_lock(self):
     self.db.ping.side_effect = DriverError('offline')
     with self.assertRaises(DriverError):

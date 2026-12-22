@@ -16,28 +16,11 @@ import unittest
 from unittest.mock import patch
 from wsgiref.simple_server import make_server
 
-ROOT = Path(__file__).resolve().parents[1]
-pkg = types.ModuleType('uweb3')
-pkg.__path__ = [str(ROOT / 'uweb3')]
-sys.modules['uweb3'] = pkg
-pm = types.ModuleType('uweb3.pagemaker')
-for name in ('PageMaker', 'WebsocketPageMaker', 'DebuggingPageMaker',
-             'LoginMixin', 'SparseAsyncPages'):
-  setattr(pm, name, type(name, (), {}))
-pm.decorators = types.SimpleNamespace()
-pm.ReloadModules = type('ReloadModules', (Exception,), {})
-sys.modules['uweb3.pagemaker'] = pm
-
+ROOT = Path(__file__).resolve().parents[2]
+import uweb3 as framework
 from uweb3 import model, request, templateparser
 from uweb3.libs.sqltalk import sqlite
 from uweb3.libs.safestring import URLpathsegmentsafestring
-
-root_file = ROOT / 'uweb3' / '__init__.py'
-if not root_file.exists():  # In isolated regression worktrees.
-  root_file = ROOT / 'root_handler.py'
-spec = importlib.util.spec_from_file_location('uweb3._test_handler', root_file)
-framework = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(framework)
 
 
 class Country(model.Record):

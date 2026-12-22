@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from model import SettingsManager
+from uweb3.model import SettingsManager
 
 
 class SettingsManagerTests(unittest.TestCase):
@@ -34,7 +34,7 @@ class SettingsManagerTests(unittest.TestCase):
     class LocalSettings(SettingsManager):
       pass
 
-    with patch("model.os.getcwd", return_value=str(self.root)):
+    with patch("uweb3.model.os.getcwd", return_value=str(self.root)):
       manager = LocalSettings()
     self.assertEqual(manager.file_location, str(self.root / "localSettings.ini"))
 
@@ -89,7 +89,7 @@ class SettingsManagerTests(unittest.TestCase):
 
   def test_failed_replace_does_not_publish(self):
     before = self.path.read_bytes()
-    with patch('model.os.replace', side_effect=OSError('failure')):
+    with patch('uweb3.model.os.replace', side_effect=OSError('failure')):
       with self.assertRaises(OSError):
         self.manager.Update('main', 'x', 'new')
     self.assertEqual(self.manager.options['main']['x'], '1')

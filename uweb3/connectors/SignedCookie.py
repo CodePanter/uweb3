@@ -26,7 +26,8 @@ class SignedCookie(Connector):
   def __init__(self, config, options, request, debug=False):
     self.debug = debug
     self.options, self.secure_cookie_secret = self._LoadSecret(config, options)
-    self.connection = (request, request.vars['cookie'], self.secure_cookie_secret)
+    self.connection = safe_cookie.Connect(
+        request, request.vars['cookie'], self.secure_cookie_secret, debug=debug)
 
   @classmethod
   def _ReadOptions(cls, config, options):
@@ -103,9 +104,14 @@ class SignedCookie(Connector):
     finally:
       os.close(fd)
 
+  def Rollback(self):
+    self.connection.rollback()
+
   def Disconnect(self):
     """Release connector-owned references without changing browser cookies."""
-    self.__dict__.pop('connection', None)
+    connection = self.__dict__.pop('connection', None)
+    if connection is not None:
+      connection.rollback()
     self.__dict__.pop('options', None)
     self.__dict__.pop('secure_cookie_secret', None)
 

@@ -10,7 +10,7 @@ from unittest.mock import patch
 import warnings
 from uweb3.libs.sqltalk.escaping import Escaping, ValidateLiteral
 
-ROOT = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[2]
 # Isolate the framework modules from optional database/web dependencies.
 pkg = types.ModuleType('uweb3')
 pkg.__path__ = [str(ROOT / 'uweb3')]

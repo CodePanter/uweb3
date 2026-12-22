@@ -98,13 +98,14 @@ class RecordTests(unittest.TestCase):
       Column('ID', Integer, primary_key=True),
       Column('name', String(32), nullable=False),
     )
+    self.meta.drop_all(self.engine)
     self.meta.create_all(self.engine)
 
   def tearDown(self):
     """Destroy tables after testing."""
     self.session.close()
-    Book.__table__.drop(self.engine)
-    Author.__table__.drop(self.engine)
+    self.meta.drop_all(self.engine)
+    self.engine.dispose()
 
   def testLoadPrimary(self):
     """[Record] Records can be loaded by primary key using FromPrimary()"""
@@ -138,9 +139,12 @@ class RecordTests(unittest.TestCase):
   def testUpdatingDeletedRecord(self):
     """Should raise an error because the record no longer exists"""
     author = Author.Create(self.session, {'name': 'B. King'})
-    Author.DeletePrimary(self.session, author.key)
+    key = author.key
+    with self.engine.begin() as connection:
+      connection.execute(Author.__table__.delete().where(Author.ID == key))
     author.name = 'S. King'
-    self.assertRaises(sqlalchemy.orm.exc.StaleDataError, author.Save())
+    self.assertRaises(sqlalchemy.orm.exc.StaleDataError, author.Save)
+    self.session.rollback()
 
   def testUpdatePrimaryKey(self):
     """Saving with an updated primary key properly saved the record"""
@@ -168,7 +172,7 @@ class RecordTests(unittest.TestCase):
 
   def testLoadRelatedSuppressedForNone(self):
     """Automatic loading is not attempted when the field value is `None`"""
-    self.assertRaises(OperationalError, Book.Create, self.session, {'title': None})
+    self.assertRaises(IntegrityError, Book.Create, self.session, {'title': None})
 
   def testVerifyNoLoad(self):
     """No loading is performed on a field that matches a class but no table"""
@@ -192,10 +196,10 @@ class RecordTests(unittest.TestCase):
 
 def DatabaseConnection():
   """Returns an SQLTalk database connection to 'uWeb3_model_test'."""
-  return create_engine('mysql://{user}:{passwd}@{host}/{db}'.format(
+  return create_engine('mysql+pymysql://{user}:{passwd}@{host}/{db}'.format(
     host='localhost',
     user='stef',
-    passwd='24192419',
+    passwd='password',
     db='uweb_test'
   ))
 

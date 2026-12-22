@@ -142,7 +142,7 @@ class Views(unittest.TestCase):
     self.assertEqual(result.headers["content-length"], len(result.content))
     self.assertTrue(result.headers["last-modified"].endswith("GMT"))
     self.assertEqual(result.headers["X-Content-Type-Options"], "nosniff")
-    self.assertEqual(result.content_type, "text/plain")
+    self.assertEqual(result.content_type, "text/plain; charset=utf-8")
 
   def test_static_rejects_double_leading_slash(self):
     view = self.make_view()
@@ -163,7 +163,7 @@ class Views(unittest.TestCase):
       self.assertEqual(view.Static(path).httpcode, 404)
     (self.root / "static" / "link").symlink_to(self.root / "static-private" / "secret")
     self.assertEqual(view.Static("link").httpcode, 404)
-    self.assertEqual(view._NotFound("anything").content_type, "text/plain")
+    self.assertEqual(view._NotFound("anything").content_type, "text/plain; charset=utf-8")
 
   def test_instance_roots_not_mutated(self):
     a = self.make_view()
@@ -220,7 +220,7 @@ class Views(unittest.TestCase):
     a = self.make_view(noparse=True)
     parser = a.parser
     parser.RegisterTag("secret", "private")
-    def fail():
+    def fail(request):
       raise RuntimeError("connection failure")
     a.connection.PostRequest = fail
     with self.assertRaises(RuntimeError):

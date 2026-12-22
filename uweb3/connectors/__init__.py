@@ -50,3 +50,5 @@ from .Mysql import Mysql
 from .Mongo import Mongo
 from .Sqlite import Sqlite
 from .SqlAlchemy import SqlAlchemy
+
+from .Memory import Memory

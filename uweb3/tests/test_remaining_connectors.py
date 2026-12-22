@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import test_connection_lifecycle as lifecycle
 
-ROOT = pathlib.Path(__file__).parent / 'uweb3'
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def load(name, file):

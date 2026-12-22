@@ -17,8 +17,8 @@ import queue
 import threading
 
 # Application specific modules
-from . import cursor
-from .. import escaping
+from . import cursor, converters
+from .. import escaping, sqlresult
 from ..escaping import EscapeField
 
 COMMIT = object()
@@ -114,7 +114,7 @@ class Connection(SQLiteEscaping, sqlite3.Connection):
     if exc_type:
       self.rollback()
       self.logger.warning('Transaction was rolled back.')
-    else:
+    elif self.autocommit_mode:
       try:
         self.commit()
       except BaseException:
@@ -168,6 +168,7 @@ class ThreadedConnection(SQLiteEscaping, threading.Thread):
     db_name = os.path.splitext(os.path.split(os.fsdecode(
         args[0] if args else kwds['database']))[1])[0]
     self.logger = logging.getLogger('sqlite_%s' % db_name)
+    self.autocommit_mode = kwds.pop('autocommit', True)
     self.sqlite_args = args
     self.sqlite_kwds = kwds
     self.queries = queue.Queue(1)
@@ -192,7 +193,7 @@ class ThreadedConnection(SQLiteEscaping, threading.Thread):
       if exc_type:
         self.rollback()
         self.logger.warning('Transaction was rolled back.')
-      else:
+      elif self.autocommit_mode:
         try:
           self.commit()
         except BaseException:
@@ -203,6 +204,10 @@ class ThreadedConnection(SQLiteEscaping, threading.Thread):
           raise
     finally:
       self.transaction_lock.release()
+
+  def autocommit(self, value):
+    with self.transaction_lock:
+      self.autocommit_mode = value
 
   def commit(self):
     return self.execute(COMMIT)

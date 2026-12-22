@@ -220,7 +220,7 @@ class Parser(dict):
   serial requests; JIT outputs live only for a single render.
   """
   def __init__(self, path=None, templates=(), dictoutput=False,
-               templateEncoding='utf-8'):
+               templateEncoding='utf-8', *, noparse=None):
     """Initializes a Parser instance.
 
     This sets up the template directory and preloads any templates given.
@@ -239,7 +239,7 @@ class Parser(dict):
     super().__init__()
     self.template_dir = path
     self.template_base = BasePath(path) if path is not None else None
-    self.dictoutput = dictoutput
+    self.dictoutput = bool(dictoutput if noparse is None else noparse)
     self.tags = {}
     self.requesttags = {}
     self.tag_functions = dict(TAG_FUNCTIONS)
@@ -474,7 +474,7 @@ class Template(list):
       \])                         # end of tag""",
       re.VERBOSE)
 
-  def __init__(self, raw_template, parser=None, dictoutput=False):
+  def __init__(self, raw_template, parser=None, dictoutput=False, *, noparse=None):
     """Initializes a Template from a string.
 
     Arguments:
@@ -488,7 +488,7 @@ class Template(list):
     """
     super().__init__()
     self.parser = parser
-    self.dictoutput = dictoutput
+    self.dictoutput = bool(dictoutput if noparse is None else noparse)
     self.scopes = [self]
     self._source = ''
     self.AddString(raw_template)

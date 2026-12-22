@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 # Do not import optional web infrastructure for this driver-only suite.
 pkg = types.ModuleType('uweb3')
-pkg.__path__ = [str(Path(__file__).resolve().parents[1] / 'uweb3')]
+pkg.__path__ = [str(Path(__file__).resolve().parents[2] / 'uweb3')]
 sys.modules['uweb3'] = pkg
 from uweb3.libs.sqltalk import sqlresult
 

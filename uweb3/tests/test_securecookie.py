@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from model import SecureCookie
+from uweb3.model import SecureCookie
 
 
 class Request:
@@ -157,55 +157,55 @@ class CookieTests(unittest.TestCase):
     self.assertFalse(cookie.valid)
 
   def test_expiry_and_cache(self):
-    with patch('model.time.time', return_value=1000):
+    with patch('uweb3.model.time.time', return_value=1000):
       cookie = Session.Create(self.connection, 1, max_age=10)
       self.assertTrue(cookie.valid)
-    with patch('model.time.time', return_value=1009):
+    with patch('uweb3.model.time.time', return_value=1009):
       self.assertTrue(cookie.valid)
       self.assertTrue(self.next_request().valid)
-    with patch('model.time.time', return_value=1010):
+    with patch('uweb3.model.time.time', return_value=1010):
       self.assertFalse(cookie.valid)
       self.assertFalse(self.next_request().valid)
 
   def test_update_does_not_extend_expiry(self):
-    with patch('model.time.time', return_value=1000):
+    with patch('uweb3.model.time.time', return_value=1000):
       ScopedSession.Create(self.connection, 1)
-    with patch('model.time.time', return_value=1100):
+    with patch('uweb3.model.time.time', return_value=1100):
       cookie = self.next_request(ScopedSession)
       cookie.Update(2)
       self.connection.cookies.update(cookie.cookies)
       self.assertTrue(cookie.valid)
-    with patch('model.time.time', return_value=1120):
+    with patch('uweb3.model.time.time', return_value=1120):
       self.assertFalse(cookie.valid)
       self.assertFalse(self.next_request(ScopedSession).valid)
 
   def test_update_can_renew(self):
-    with patch('model.time.time', return_value=1000):
+    with patch('uweb3.model.time.time', return_value=1000):
       cookie = Session.Create(self.connection, 1, max_age=10)
-    with patch('model.time.time', return_value=1005):
+    with patch('uweb3.model.time.time', return_value=1005):
       cookie.Update(2, max_age=20)
-    with patch('model.time.time', return_value=1010):
+    with patch('uweb3.model.time.time', return_value=1010):
       self.assertTrue(cookie.valid)
-    with patch('model.time.time', return_value=1025):
+    with patch('uweb3.model.time.time', return_value=1025):
       self.assertFalse(cookie.valid)
 
   def test_explicit_expiry_overrides_class_lifetime(self):
-    with patch('model.time.time', return_value=1000):
+    with patch('uweb3.model.time.time', return_value=1000):
       date = datetime.datetime.fromtimestamp(1005, datetime.timezone.utc)
       cookie = ScopedSession.Create(self.connection, 1, expires=date)
-    with patch('model.time.time', return_value=1005):
+    with patch('uweb3.model.time.time', return_value=1005):
       self.assertFalse(cookie.valid)
 
   def test_explicit_max_age_alias(self):
-    with patch('model.time.time', return_value=1000):
+    with patch('uweb3.model.time.time', return_value=1000):
       cookie = ScopedSession.Create(self.connection, 1, **{'max-age': 2})
-    with patch('model.time.time', return_value=1002):
+    with patch('uweb3.model.time.time', return_value=1002):
       self.assertFalse(cookie.valid)
 
   def test_session_no_expiry(self):
-    with patch('model.time.time', return_value=1000):
+    with patch('uweb3.model.time.time', return_value=1000):
       cookie = Session.Create(self.connection, 1)
-    with patch('model.time.time', return_value=1000000):
+    with patch('uweb3.model.time.time', return_value=1000000):
       self.assertTrue(cookie.valid)
       self.assertTrue(self.next_request().valid)
 
@@ -232,7 +232,7 @@ class CookieTests(unittest.TestCase):
   def test_verify_before_json_decode(self):
     Session.Create(self.connection, 1)
     self.connection.cookies['session'] += 'x'
-    with patch('model.json.loads', side_effect=AssertionError('decoded invalid signature')):
+    with patch('uweb3.model.json.loads', side_effect=AssertionError('decoded invalid signature')):
       self.assertFalse(self.next_request().valid)
 
   def test_empty_secret_rejected(self):

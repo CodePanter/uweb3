@@ -94,6 +94,7 @@ class RecordTests(unittest.TestCase):
   def setUp(self):
     """Sets up the tests for the Record class."""
     self.connection = DatabaseConnection()
+    self.addCleanup(self.connection.close)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS `author`')
       cursor.Execute('DROP TABLE IF EXISTS `book`')
@@ -109,12 +110,16 @@ class RecordTests(unittest.TestCase):
                             PRIMARY KEY (`ID`)
                           ) ENGINE=InnoDB DEFAULT CHARSET=utf8""")
   def tearDown(self):
+      self.connection.rollback()
+      Author.autocommit(self.connection, True)
       with self.connection as cursor:
         cursor.Execute('DROP TABLE IF EXISTS `author`')
         cursor.Execute('DROP TABLE IF EXISTS `book`')
 
   def getsecondConnection(self):
-    return DatabaseConnection()
+    connection = DatabaseConnection()
+    self.addCleanup(connection.close)
+    return connection
 
   def testLoadPrimary(self):
     """[Record] Records can be loaded by primary key using FromPrimary()"""
@@ -261,6 +266,7 @@ class NonStandardTableAndRelations(unittest.TestCase):
   def setUp(self):
     """Sets up the tests for the Record class."""
     self.connection = DatabaseConnection()
+    self.addCleanup(self.connection.close)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS `writers`')
       cursor.Execute('DROP TABLE IF EXISTS `book`')
@@ -276,6 +282,8 @@ class NonStandardTableAndRelations(unittest.TestCase):
                             PRIMARY KEY (`ID`)
                           ) ENGINE=InnoDB DEFAULT CHARSET=utf8""")
   def tearDown(self):
+      self.connection.rollback()
+      Author.autocommit(self.connection, True)
       with self.connection as cursor:
         cursor.Execute('DROP TABLE IF EXISTS `writers`')
         cursor.Execute('DROP TABLE IF EXISTS `book`')
@@ -283,7 +291,7 @@ class NonStandardTableAndRelations(unittest.TestCase):
   def testVerifyNoLoad(self):
     """No loading is performed on a field that matches a class but no table"""
     book = Book(self.connection, {'writer': 1, 'title': 'Trouble Shooter'})
-    self.assertEquals(book['writer'], 1)
+    self.assertEqual(book['writer'], 1)
 
   def testVerifyFailedLoad(self):
     """Loading is attempted for the field name matching the Record's table """
@@ -294,7 +302,7 @@ class NonStandardTableAndRelations(unittest.TestCase):
     """Loading works from the adjusted table name"""
     author = Writer.Create(self.connection, {'name': 'R. Ludlum'})
     book = Book(self.connection, {'writers': 1, 'title': 'Bourne Identity'})
-    self.assertEquals(book['writers'], author)
+    self.assertEqual(book['writers'], author)
 
   def testLoadWithForeignRelationMapping(self):
     """Loading from alternative fieldname->table relation works"""
@@ -312,6 +320,7 @@ class VersionedRecordTests(unittest.TestCase):
   def setUp(self):
     """Sets up the tests for the VersionedRecord class."""
     self.connection = DatabaseConnection()
+    self.addCleanup(self.connection.close)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS `versionedAuthor`')
       cursor.Execute('DROP TABLE IF EXISTS `versionedBook`')
@@ -332,6 +341,8 @@ class VersionedRecordTests(unittest.TestCase):
                           ) ENGINE=InnoDB DEFAULT CHARSET=utf8""")
 
   def tearDown(self):
+      self.connection.rollback()
+      Author.autocommit(self.connection, True)
       with self.connection as cursor:
         cursor.Execute('DROP TABLE IF EXISTS `versionedAuthor`')
         cursor.Execute('DROP TABLE IF EXISTS `versionedBook`')
@@ -447,6 +458,7 @@ class CompoundKeyRecordTests(unittest.TestCase):
   def setUp(self):
     """Sets up the tests for the VersionedRecord class."""
     self.connection = DatabaseConnection()
+    self.addCleanup(self.connection.close)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS`compounded`')
       cursor.Execute("""CREATE TABLE `compounded` (
@@ -457,6 +469,8 @@ class CompoundKeyRecordTests(unittest.TestCase):
                           ) ENGINE=InnoDB DEFAULT CHARSET=utf8""")
 
   def tearDown(self):
+    self.connection.rollback()
+    Author.autocommit(self.connection, True)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS`compounded`')
 
@@ -500,6 +514,7 @@ class SqliteTest(BaseRecordTests):
     self.record_class = BasicTestRecordSqlite
     # self.record_class._PRIMARY_KEY = 'ID'
     self.connection = SqliteConnection()
+    self.addCleanup(self.connection.close)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS "author"')
       cursor.Execute('DROP TABLE IF EXISTS "book"')
@@ -515,6 +530,8 @@ class SqliteTest(BaseRecordTests):
                         "title" TEXT
                       )""")
   def tearDown(self):
+    self.connection.rollback()
+    Author.autocommit(self.connection, True)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS "author"')
       cursor.Execute('DROP TABLE IF EXISTS "book"')
@@ -524,6 +541,7 @@ class SqliteTransactionTest(RecordTests):
     """Sets up the tests for the VersionedRecord class."""
     self.record_class = BasicTestRecordSqlite
     self.connection = SqliteConnection()
+    self.addCleanup(self.connection.close)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS "author"')
       cursor.Execute('DROP TABLE IF EXISTS "book"')
@@ -539,12 +557,16 @@ class SqliteTransactionTest(RecordTests):
                         "title" TEXT
                       )""")
   def tearDown(self):
+    self.connection.rollback()
+    Author.autocommit(self.connection, True)
     with self.connection as cursor:
       cursor.Execute('DROP TABLE IF EXISTS "author"')
       cursor.Execute('DROP TABLE IF EXISTS "book"')
 
   def getsecondConnection(self):
-    return SqliteConnection()
+    connection = SqliteConnection()
+    self.addCleanup(connection.close)
+    return connection
 
 class CookieTests(unittest.TestCase):
   def setUp(self):
