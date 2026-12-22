@@ -257,7 +257,7 @@ class uWeb:
           if not isinstance(response.text, Basesafestring) and not isinstance(response.text, bytes):
             # make sure we always output Safe Strings for our known content-types
             clean_content_type = response.clean_content_type()
-            encoder = self.encoders.get(clean_content_type, self.encoders['application/xml'] if clean_content_type.endswith('xml') else self.encoders['default']
+            encoder = self.encoders.get(clean_content_type, self.encoders['application/xml'] if clean_content_type.endswith('xml') else self.encoders['default'])
             response.text = encoder(response.text)
 
         # CSP might be unneeded for some static content,
