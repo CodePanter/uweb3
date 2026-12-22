@@ -474,7 +474,7 @@ class Template(list):
       \])                         # end of tag""",
       re.VERBOSE)
 
-  def __init__(self, raw_template, parser=None, dictoutput=False, *):
+  def __init__(self, raw_template, parser=None, dictoutput=False):
     """Initializes a Template from a string.
 
     Arguments:
@@ -739,7 +739,7 @@ class Template(list):
 
 class FileTemplate(Template):
   """Template class that loads from file."""
-  def __init__(self, template_path, parser=None, encoding='utf-8', *,
+  def __init__(self, template_path, parser=None, encoding='utf-8',
                base=None, resource=None, dictoutput=False):
     """Initializes a FileTemplate based on a given template path.
 
