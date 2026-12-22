@@ -203,7 +203,7 @@ class CookieTests(unittest.TestCase):
 
     def test_explicit_expiry_overrides_class_lifetime(self):
         with patch("uweb3.model.time.time", return_value=1000):
-            date = datetime.datetime.fromtimestamp(1005, datetime.UTC)
+            date = datetime.datetime.fromtimestamp(1005, datetime.timezone.UTC)
             cookie = ScopedSession.Create(self.connection, 1, expires=date)
         with patch("uweb3.model.time.time", return_value=1005):
             self.assertFalse(cookie.valid)
