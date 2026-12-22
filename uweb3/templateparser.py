@@ -11,7 +11,7 @@ Error classes:
 """
 __author__ = ('Elmer de Looff <elmer@underdark.nl>',
               'Jan Klopper <jan@underdark.nl>')
-__version__ = '1.7'
+__version__ = '1.8'
 
 # Standard modules
 import os
@@ -220,7 +220,7 @@ class Parser(dict):
   serial requests; JIT outputs live only for a single render.
   """
   def __init__(self, path=None, templates=(), dictoutput=False,
-               templateEncoding='utf-8', *):
+               templateEncoding='utf-8'):
     """Initializes a Parser instance.
 
     This sets up the template directory and preloads any templates given.
