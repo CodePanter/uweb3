@@ -1,6 +1,7 @@
 #!/usr/bin/python
 """SQLTalk MySQL Cursor class."""
-__author__ = 'Elmer de Looff <elmer@underdark.nl>'
+__author__ = ('Elmer de Looff <elmer@underdark.nl>',
+              'Jan Klopper <jan@underdark.nl>')
 __version__ = '0.13'
 
 # Standard modules

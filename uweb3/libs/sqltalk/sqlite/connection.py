@@ -3,7 +3,8 @@
 an SQLite database. From this connection, cursor objects can be created, which
 use the escaping and character encoding facilities offered by the connection.
 """
-__author__ = 'Elmer de Looff <elmer@underdark.nl>'
+__author__ = ('Elmer de Looff <elmer@underdark.nl>',
+              'Jan Klopper <jan@underdark.nl>')
 __version__ = '0.3'
 
 # Standard modules

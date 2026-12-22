@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """SQLTalk SQLite Cursor class."""
-__author__ = 'Elmer de Looff <elmer@underdark.nl>'
+__author__ = ('Elmer de Looff <elmer@underdark.nl>',
+              'Jan Klopper <jan@underdark.nl>')
 __version__ = '0.5'
 
 import sqlite3
@@ -8,21 +9,9 @@ import sqlite3
 from .. import sqlresult
 from ..cursor import QueryBuilder
 
-class Cursor(base_cursor.BaseCursor):
-  DatabaseError = sqlite3.DatabaseError
-  DataError = sqlite3.DataError
-  Error = sqlite3.Error
-  IntegrityError = sqlite3.IntegrityError
-  InterfaceError = sqlite3.InterfaceError
-  InternalError = sqlite3.InternalError
-  NotSupportedError = sqlite3.NotSupportedError
-  OperationalError = sqlite3.OperationalError
-  ProgrammingError = sqlite3.ProgrammingError
-  Warning = sqlite3.Warning
 
 class Cursor(QueryBuilder):
   def __init__(self, connection):
-    super().__init__(connection)
     self.connection = connection
     # ThreadedConnection executes on its owner thread.
     self.cursor = connection.cursor() if hasattr(connection, 'cursor') else connection
