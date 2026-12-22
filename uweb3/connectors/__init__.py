@@ -5,12 +5,6 @@ available connectors."""
 __author__ = "Jan Klopper (jan@underdark.nl)"
 __version__ = 0.1
 
-from .SignedCookie import SignedCookie
-from .Mysql import Mysql
-from .Mongo import Mongo
-from .Sqlite import Sqlite
-from .SqlAlchemy import SqlAlchemy
-
 
 class Connector:
     """Base Connector class, subclass from this to create your own connectors.
@@ -52,6 +46,13 @@ class Connector:
     def Rollback(self):
         """Standard interface to rollback any pending commits"""
         raise NotImplementedError
+
+
+from .SignedCookie import SignedCookie  # noqa: E402
+from .Mysql import Mysql  # noqa: E402
+from .Mongo import Mongo  # noqa: E402
+from .Sqlite import Sqlite  # noqa: E402
+from .SqlAlchemy import SqlAlchemy  # noqa: E402
 
 
 __all__ = (Connector, SignedCookie, Mysql, Mongo, Sqlite, SqlAlchemy)
