@@ -7,7 +7,7 @@ import http.cookies as cookie
 import json
 
 # uWeb modules
-from . import responsetype
+from . import response as responsetype
 
 MAX_COOKIE_LENGTH = 4096
 MAX_REQUEST_BODY_SIZE = 20000000  # 20MB
