@@ -25,12 +25,16 @@ pip-log.txt
 .coverage
 .tox
 nosetests.xml
+.noseids
 
 # Translations
 *.mo
 
 uweb3-venv
+env
+venv
 features
 *.vscode
 *.log
 *.out
+scaffold/
